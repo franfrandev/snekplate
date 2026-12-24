@@ -1,0 +1,148 @@
+//! Exercise the actual binary, including JSON-RPC framing and shutdown.
+
+use lsp_server::{Message, Notification, Request};
+use serde_json::{Value, json};
+use std::io::BufReader;
+use std::process::{Command, Stdio};
+
+#[test]
+fn stdio_navigation() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_snekplate"))
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |id: i32, method: &str, params: Value| -> Value {
+        let msg = if id == 0 {
+            Message::Notification(Notification::new(method.into(), params))
+        } else {
+            Message::Request(Request::new(id.into(), method.into(), params))
+        };
+        msg.write(&mut input).unwrap();
+        if id == 0 {
+            return Value::Null;
+        }
+        let Some(Message::Response(response)) = Message::read(&mut out).unwrap() else {
+            panic!("expected a response")
+        };
+        assert_eq!(response.id, id.into());
+        assert!(response.error.is_none(), "{:?}", response.error);
+        response.result.unwrap_or(Value::Null)
+    };
+    let init = send(1, "initialize", json!({"capabilities":{}}));
+    assert_eq!(init["capabilities"]["hoverProvider"], true);
+    assert_eq!(init["capabilities"]["textDocumentSync"]["change"], 2);
+    assert_eq!(
+        init["capabilities"]["semanticTokensProvider"]["legend"]["tokenModifiers"],
+        json!(["declaration", "defaultLibrary", "readonly", "static"])
+    );
+    send(0, "initialized", json!({}));
+    let uri = "file:///counter.vy";
+    send(
+        0,
+        "textDocument/didOpen",
+        json!({"textDocument":{"uri":uri,"languageId":"vyper","version":1,"text":include_str!("../examples/counter.vy")}}),
+    );
+    let p = json!({"textDocument":{"uri":uri},"position":{"line":7,"character":12},"context":{"includeDeclaration":false}});
+    assert_eq!(
+        send(2, "textDocument/definition", p.clone()),
+        json!({"uri":uri,"range":{"start":{"line":2,"character":0},"end":{"line":2,"character":7}}})
+    );
+    let references = send(3, "textDocument/references", p.clone());
+    let lines = |results: &Value| {
+        results
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|site| site["range"]["start"]["line"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines(&references), [6, 11, 12]);
+
+    let mut declaration = p.clone();
+    declaration["position"] = json!({"line":2,"character":0});
+    declaration["context"]["includeDeclaration"] = json!(true);
+    assert!(send(10, "textDocument/definition", declaration.clone()).is_null());
+    assert_eq!(
+        lines(&send(11, "textDocument/references", declaration)),
+        [6, 7, 11, 12]
+    );
+    let h = send(4, "textDocument/documentHighlight", p.clone());
+    assert_eq!(
+        h.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["kind"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [3, 2, 3, 2, 3]
+    );
+    let tokens = send(5, "textDocument/semanticTokens/full", p.clone());
+    let data = tokens["data"].as_array().unwrap();
+    assert!(!data.is_empty() && data.len() % 5 == 0);
+    send(
+        0,
+        "textDocument/didChange",
+        json!({"textDocument":{"uri":uri,"version":2},"contentChanges":[{"range":{"start":{"line":6,"character":29},"end":{"line":6,"character":36}},"text":"other"}]}),
+    );
+    let mut q = p.clone();
+    q["context"]["includeDeclaration"] = json!(true);
+    assert_eq!(lines(&send(6, "textDocument/references", q)), [2, 11, 12]);
+    assert_eq!(
+        lines(&send(7, "textDocument/references", p.clone())),
+        [11, 12]
+    );
+    send(
+        0,
+        "textDocument/didClose",
+        json!({"textDocument":{"uri":uri}}),
+    );
+    assert!(send(8, "textDocument/definition", p).is_null());
+    send(
+        0,
+        "textDocument/didOpen",
+        json!({"textDocument":{"uri":uri,"languageId":"vyper","version":1,"text":include_str!("../examples/natspec.vy")}}),
+    );
+    let hover = send(
+        12,
+        "textDocument/hover",
+        json!({"textDocument":{"uri":uri},"position":{"line":20,"character":18}}),
+    );
+    assert_eq!(
+        hover["range"],
+        json!({"start":{"line":20,"character":16},"end":{"line":20,"character":22}})
+    );
+    assert_eq!(hover["contents"]["kind"], "plaintext");
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("@notice Calculate the total with fees.")
+    );
+    send(
+        0,
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri,"version":2},
+            "contentChanges":[{"text":"def f():\n    return len(msg.data)"}]
+        }),
+    );
+    let builtin = json!({"textDocument":{"uri":uri},"position":{"line":1,"character":12}});
+    let info = send(13, "textDocument/hover", builtin.clone());
+    assert_eq!(
+        info["range"],
+        json!({"start":{"line":1,"character":11},"end":{"line":1,"character":14}})
+    );
+    assert!(
+        info["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Vyper builtin function\nlen(")
+    );
+    assert!(send(14, "textDocument/definition", builtin).is_null());
+    send(9, "shutdown", Value::Null);
+    send(0, "exit", Value::Null);
+    assert!(child.wait().unwrap().success());
+}

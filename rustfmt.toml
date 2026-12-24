@@ -1,0 +1,4 @@
+# Stable options only, so `cargo fmt` works on any toolchain.
+# Note: rustfmt keeps blank lines between items but cannot enforce them on stable.
+style_edition = "2024"
+newline_style = "Unix"
