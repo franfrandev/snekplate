@@ -2,6 +2,8 @@
 //! semantics/environment.py and semantics/types/primitives.py at that tag.
 //! Generic signatures summarize the compiler's argument-dependent types.
 
+use crate::hover::Documentation;
+
 type Text = &'static str;
 type Member = (Text, Text, Text);
 
@@ -314,7 +316,7 @@ pub fn constant(name: &str) -> Option<Builtin<'static>> {
 }
 
 impl Builtin<'_> {
-    pub fn describe(&self, name: &str) -> String {
+    pub fn describe(&self, name: &str) -> Documentation {
         match self {
             Self::Function(signature, description) => {
                 let note = match name {
@@ -325,7 +327,11 @@ impl Builtin<'_> {
                     }
                     _ => "",
                 };
-                format!("Vyper builtin function\n{name}{signature}\n\n{note}{description}")
+                Documentation::builtin(
+                    "function",
+                    format!("{name}{signature}"),
+                    format!("{note}{description}"),
+                )
             }
             Self::Environment(members) => {
                 let fields = members
@@ -338,19 +344,19 @@ impl Builtin<'_> {
                 } else {
                     name
                 };
-                format!("Vyper builtin environment\n{title}\n\n{fields}")
+                Documentation::builtin("environment", title, fields)
             }
-            Self::Property(owner, (_, ty, description)) => {
-                format!("Vyper builtin property (read-only)\n{owner}.{name}: {ty}\n\n{description}")
-            }
-            Self::Constant(description) => {
-                format!("Vyper builtin constant\n{name}\n\n{description}")
-            }
+            Self::Property(owner, (_, ty, description)) => Documentation::builtin(
+                "property (read-only)",
+                format!("{owner}.{name}: {ty}"),
+                *description,
+            ),
+            Self::Constant(description) => Documentation::builtin("constant", name, *description),
         }
     }
 }
 
-pub fn type_description(name: &str) -> Option<String> {
+pub fn type_description(name: &str) -> Option<Documentation> {
     let description = match name {
         "address" => {
             "A 20-byte account address. Members include balance, code, codehash, codesize and is_contract."
@@ -374,8 +380,10 @@ pub fn type_description(name: &str) -> Option<String> {
                 return None;
             }
             return match prefix {
-                "bytes" if n <= 32 => Some(format!(
-                    "Vyper builtin type\n{name}\n\nFixed-length byte sequence of size {n}."
+                "bytes" if n <= 32 => Some(Documentation::builtin(
+                    "type",
+                    name,
+                    format!("Fixed-length byte sequence of size {n}."),
                 )),
                 "int" | "uint" if n <= 256 && n % 8 == 0 => {
                     let sign = if prefix == "int" {
@@ -383,18 +391,22 @@ pub fn type_description(name: &str) -> Option<String> {
                     } else {
                         "unsigned"
                     };
-                    Some(format!(
-                        "Vyper builtin type\n{name}\n\n{n}-bit {sign} integer. Arithmetic checks for overflow by default."
+                    Some(Documentation::builtin(
+                        "type",
+                        name,
+                        format!(
+                            "{n}-bit {sign} integer. Arithmetic checks for overflow by default."
+                        ),
                     ))
                 }
                 _ => None,
             };
         }
     };
-    Some(format!("Vyper builtin type\n{name}\n\n{description}"))
+    Some(Documentation::builtin("type", name, description))
 }
 
-pub fn decorator(name: &str) -> Option<String> {
+pub fn decorator(name: &str) -> Option<Documentation> {
     let description = match name {
         "external" => "Exposes a function through the contract ABI.",
         "internal" => "Makes a function callable from within the contract.",
@@ -414,5 +426,9 @@ pub fn decorator(name: &str) -> Option<String> {
         "reentrant" => "Opts out of the default guard enabled by the nonreentrancy pragma.",
         _ => return None,
     };
-    Some(format!("Vyper builtin decorator\n@{name}\n\n{description}"))
+    Some(Documentation::builtin(
+        "decorator",
+        format!("@{name}"),
+        description,
+    ))
 }

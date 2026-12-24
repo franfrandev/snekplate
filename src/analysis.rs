@@ -17,12 +17,20 @@ pub enum Role {
     Type,
     Event,
     Member,
+    Constant,
+    Immutable,
 }
 
 impl Role {
-    /// Index into [`LEGEND`]; the variants are declared in legend order.
-    pub fn token(self) -> u32 {
-        self as u32
+    /// LSP has no constant token. IntelliJ styles static properties as constants.
+    fn semantic_token(self, flags: u32) -> (u32, u32) {
+        match self {
+            Self::Constant => (Self::Property as u32, flags | STATIC | READONLY),
+            // Immutables are set once per deployment.
+            Self::Immutable => (Self::Property as u32, flags | READONLY),
+            // The other variants are in LEGEND order.
+            _ => (self as u32, flags),
+        }
     }
 }
 
@@ -159,25 +167,21 @@ fn header(s: &[Word<'_>], owner: &str) -> Option<(usize, String, Role, String)> 
         _ if s[0].token.kind == Kind::Name
             && (second == ":" || (!owner.is_empty() && second.is_empty())) =>
         {
-            let mut j = 2;
-            while matches!(
-                name(s, j),
-                "public" | "immutable" | "constant" | "transient" | "indexed"
-            ) && name(s, j + 1) == "("
-            {
-                j += 2;
-            }
-            let role = if !owner.is_empty() && second.is_empty() {
+            let mut role = if !owner.is_empty() && second.is_empty() {
                 Role::Member
-            } else if owner.is_empty()
-                && s[2..j.min(s.len())]
-                    .iter()
-                    .any(|w| matches!(w.token.text.as_str(), "constant" | "immutable"))
-            {
-                Role::Variable
             } else {
                 Role::Property
             };
+            let mut j = 2;
+            while name(s, j + 1) == "(" {
+                match name(s, j) {
+                    "constant" if owner.is_empty() => role = Role::Constant,
+                    "immutable" if owner.is_empty() => role = Role::Immutable,
+                    "public" | "transient" | "indexed" => {}
+                    _ => break,
+                }
+                j += 2;
+            }
             (
                 0,
                 if owner.is_empty() {
@@ -503,10 +507,10 @@ impl Document {
         self.resolve(p).map_or(&[], |(_, sites)| sites)
     }
 
-    pub fn hover(&self, p: Position) -> Option<lsp_types::Hover> {
+    pub fn hover(&self, p: Position, kind: &lsp_types::MarkupKind) -> Option<lsp_types::Hover> {
         if let Some((site, sites)) = self.resolve(p) {
             let declaration = sites.iter().find(|s| s.access == Access::Declare)?;
-            return Some(crate::hover::describe(&self.lines, declaration, site.range));
+            return Some(crate::hover::describe(&self.lines, declaration).render(kind, site.range));
         }
 
         let tokens = &self.lines.get(p.line as usize)?.tokens;
@@ -522,7 +526,7 @@ impl Document {
             Kind::Decorator => builtins::decorator(name)?,
             _ => return None,
         };
-        Some(crate::hover::plaintext(value, token.range(p.line)))
+        Some(value.render(kind, token.range(p.line)))
     }
 
     // Only classify unresolved names. Builtins have no source location to navigate to.
@@ -558,32 +562,29 @@ impl Document {
             for (i, t) in l.tokens.iter().enumerate() {
                 let p = Position::new(line as u32, t.col);
                 let (kind, flags) = if let Some((s, _)) = self.positions.get(&p) {
-                    (
-                        s.role.token(),
-                        if s.access == Access::Declare {
-                            DECLARATION
-                        } else {
-                            0
-                        },
-                    )
+                    s.role.semantic_token(if s.access == Access::Declare {
+                        DECLARATION
+                    } else {
+                        0
+                    })
                 } else {
                     match t.kind {
                         Kind::Name => match self.builtin_name(p.line, &l.tokens, i) {
                             Some(Builtin::Function(..)) => {
-                                (Role::Function.token(), DEFAULT_LIBRARY)
+                                Role::Function.semantic_token(DEFAULT_LIBRARY)
                             }
                             // IntelliJ renders ordinary variables as plain text.
                             Some(Builtin::Environment(_)) => (KEYWORD, DEFAULT_LIBRARY),
                             Some(Builtin::Property(owner, _)) => {
                                 let flags = if owner == "self" { 0 } else { STATIC };
-                                (Role::Property.token(), DEFAULT_LIBRARY | READONLY | flags)
+                                Role::Property.semantic_token(DEFAULT_LIBRARY | READONLY | flags)
                             }
                             Some(Builtin::Constant(_)) => {
-                                (Role::Variable.token(), DEFAULT_LIBRARY | READONLY)
+                                Role::Constant.semantic_token(DEFAULT_LIBRARY)
                             }
                             None => continue,
                         },
-                        Kind::Builtin => (Role::Type.token(), DEFAULT_LIBRARY),
+                        Kind::Builtin => Role::Type.semantic_token(DEFAULT_LIBRARY),
                         Kind::Keyword => (KEYWORD, 0),
                         Kind::Number => (NUMBER, 0),
                         Kind::String => (STRING, 0),

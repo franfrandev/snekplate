@@ -7,6 +7,18 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn stdio_navigation() {
+    check_navigation(json!({}), "plaintext");
+}
+
+#[test]
+fn stdio_markdown_hover() {
+    check_navigation(
+        json!({"textDocument":{"hover":{"contentFormat":["markdown","plaintext"]}}}),
+        "markdown",
+    );
+}
+
+fn check_navigation(capabilities: Value, format: &str) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_snekplate"))
         .arg("--stdio")
         .stdin(Stdio::piped())
@@ -32,7 +44,7 @@ fn stdio_navigation() {
         assert!(response.error.is_none(), "{:?}", response.error);
         response.result.unwrap_or(Value::Null)
     };
-    let init = send(1, "initialize", json!({"capabilities":{}}));
+    let init = send(1, "initialize", json!({"capabilities":capabilities}));
     assert_eq!(init["capabilities"]["hoverProvider"], true);
     assert_eq!(init["capabilities"]["textDocumentSync"]["change"], 2);
     assert_eq!(
@@ -114,33 +126,40 @@ fn stdio_navigation() {
         hover["range"],
         json!({"start":{"line":20,"character":16},"end":{"line":20,"character":22}})
     );
-    assert_eq!(hover["contents"]["kind"], "plaintext");
-    assert!(
-        hover["contents"]["value"]
-            .as_str()
-            .unwrap()
-            .contains("@notice Calculate the total with fees.")
-    );
+    assert_eq!(hover["contents"]["kind"], format);
+    let value = hover["contents"]["value"].as_str().unwrap();
+    if format == "markdown" {
+        assert!(value.starts_with("```vyper\ndef _quote(amount: uint256) -> uint256:\n```\n\nCalculate the total with fees."));
+        assert!(value.contains(
+            "\n\n**Parameter** `amount` — Amount before fees.\n\n**Returns** — Total amount due."
+        ));
+    } else {
+        assert!(value.contains("@notice Calculate the total with fees."));
+    }
     send(
         0,
         "textDocument/didChange",
         json!({
             "textDocument":{"uri":uri,"version":2},
-            "contentChanges":[{"text":"def f():\n    return len(msg.data)"}]
+            "contentChanges":[{"text":"def f():\n    return convert(msg.sender, uint256)"}]
         }),
     );
     let builtin = json!({"textDocument":{"uri":uri},"position":{"line":1,"character":12}});
     let info = send(13, "textDocument/hover", builtin.clone());
     assert_eq!(
         info["range"],
-        json!({"start":{"line":1,"character":11},"end":{"line":1,"character":14}})
+        json!({"start":{"line":1,"character":11},"end":{"line":1,"character":18}})
     );
-    assert!(
-        info["contents"]["value"]
-            .as_str()
-            .unwrap()
-            .contains("Vyper builtin function\nlen(")
-    );
+    assert_eq!(info["contents"]["kind"], format);
+    let value = info["contents"]["value"].as_str().unwrap();
+    if format == "markdown" {
+        assert_eq!(
+            value,
+            "```vyper\nconvert(value, target_type: T) -> T\n```\n\n**Vyper builtin function**\n\nConverts a value to the specified type. Numeric conversions check that the result fits."
+        );
+    } else {
+        assert!(value.starts_with("Vyper builtin function\nconvert("));
+    }
     assert!(send(14, "textDocument/definition", builtin).is_null());
     send(9, "shutdown", Value::Null);
     send(0, "exit", Value::Null);

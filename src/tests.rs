@@ -196,14 +196,10 @@ fn incremental_matches_reopening_every_snapshot() {
     }
 }
 
-#[test]
-fn builtin_semantic_tokens() {
-    let source = "def f():
-    assert msg.sender == tx.origin
-    return convert(len(msg.data), uint256) + block.timestamp + MAX_UINT256
-def g(msg: Foo, len: uint256):
-    return msg.sender + len + other.max() + chain.id + self.balance";
-    let doc = Document::open(source, 1);
+fn semantic_tokens<'a>(
+    doc: &Document,
+    source: &'a str,
+) -> Vec<(usize, &'a str, &'static str, u32)> {
     let mut line = 0;
     let mut col = 0;
     let mut tokens = Vec::new();
@@ -214,10 +210,89 @@ def g(msg: Foo, len: uint256):
         line += delta as usize;
         col = if delta == 0 { col } else { 0 } + offset as usize;
         let text = &source.lines().nth(line).unwrap()[col..col + length as usize];
-        if matches!(line, 1 | 2 | 4) && !matches!(text, "return" | "+" | "assert" | "==") {
-            tokens.push((text, LEGEND[kind as usize], flags));
-        }
+        tokens.push((line, text, LEGEND[kind as usize], flags));
     }
+    tokens
+}
+
+#[test]
+fn constant_semantic_tokens() {
+    let source = "LIMIT: public(constant(uint256)) = 5
+RATE: constant(uint256) = 2
+OWNER: immutable(address)
+def f():
+    return LIMIT + RATE
+def g(LIMIT: uint256):
+    return LIMIT";
+    let doc = Document::open(source, 1);
+    let names: Vec<_> = semantic_tokens(&doc, source)
+        .into_iter()
+        .filter(|(_, text, _, _)| matches!(*text, "LIMIT" | "RATE" | "OWNER"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (0, "LIMIT", "property", 13),
+            (1, "RATE", "property", 13),
+            (2, "OWNER", "property", 5),
+            (4, "LIMIT", "property", 12),
+            (4, "RATE", "property", 12),
+            (5, "LIMIT", "parameter", 1),
+            (6, "LIMIT", "parameter", 0),
+        ]
+    );
+    group(&doc, &[(0, 0, Declare), (4, 11, Read)]);
+}
+
+#[test]
+fn immutable_semantic_tokens() {
+    let source = "OWNER: public(immutable(address))
+@deploy
+def __init__():
+    OWNER = msg.sender
+def owner() -> address:
+    return OWNER
+def local(OWNER: address) -> address:
+    return OWNER";
+    let mut doc = Document::open(source, 1);
+    let owners = |doc: &Document, source: &str| {
+        semantic_tokens(doc, source)
+            .into_iter()
+            .filter(|(_, text, _, _)| *text == "OWNER")
+            .map(|(line, _, kind, flags)| (line, kind, flags))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        owners(&doc, source),
+        [
+            (0, "property", 5),
+            (3, "property", 4),
+            (5, "property", 4),
+            (6, "parameter", 1),
+            (7, "parameter", 0),
+        ]
+    );
+    group(&doc, &[(0, 0, Declare), (3, 4, Write), (5, 11, Read)]);
+    doc.change(vec![edit(0, 14, 23, "constant")], 2).unwrap();
+    let updated = source.replace("immutable", "constant");
+    assert_eq!(owners(&doc, &updated)[2], (5, "property", 12));
+}
+
+#[test]
+fn builtin_semantic_tokens() {
+    let source = "def f():
+    assert msg.sender == tx.origin
+    return convert(len(msg.data), uint256) + block.timestamp + MAX_UINT256
+def g(msg: Foo, len: uint256):
+    return msg.sender + len + other.max() + chain.id + self.balance";
+    let doc = Document::open(source, 1);
+    let tokens: Vec<_> = semantic_tokens(&doc, source)
+        .into_iter()
+        .filter(|(line, text, _, _)| {
+            matches!(line, 1 | 2 | 4) && !matches!(*text, "return" | "+" | "assert" | "==")
+        })
+        .map(|(_, text, kind, flags)| (text, kind, flags))
+        .collect();
     assert_eq!(
         tokens,
         [
@@ -232,7 +307,7 @@ def g(msg: Foo, len: uint256):
             ("uint256", "type", 2),
             ("block", "keyword", 2),
             ("timestamp", "property", 14),
-            ("MAX_UINT256", "variable", 6),
+            ("MAX_UINT256", "property", 14),
             ("msg", "parameter", 0),
             ("len", "parameter", 0),
             ("chain", "keyword", 2),
@@ -246,7 +321,7 @@ def g(msg: Foo, len: uint256):
 }
 
 fn hover_text(d: &Document, line: u32, col: u32) -> String {
-    let hover = d.hover(pos(line, col)).unwrap();
+    let hover = d.hover(pos(line, col), &MarkupKind::PlainText).unwrap();
     let lsp_types::HoverContents::Markup(content) = hover.contents else {
         panic!("expected hover markup")
     };
@@ -274,8 +349,8 @@ fn hover_resolves_docs_and_tracks_edits() {
         hover_text(&doc, 20, 23),
         "def quote(amount: uint256) -> uint256:"
     );
-    assert!(doc.hover(pos(9, 14)).is_none());
-    assert!(doc.hover(pos(20, 22)).is_none());
+    assert!(doc.hover(pos(9, 14), &MarkupKind::PlainText).is_none());
+    assert!(doc.hover(pos(20, 22), &MarkupKind::PlainText).is_none());
     doc.change(vec![edit(9, 12, 21, "Compute")], 2).unwrap();
     assert!(hover_text(&doc, 20, 18).contains("@notice Compute the total"));
 }
@@ -298,7 +373,7 @@ fn hover_ignores_unrelated_strings_and_ambiguous_names() {
         "x: uint256\nx: uint256\ndef f():\n    self.x = 2\n    log Something(\"@notice unrelated\")\ndef g():\n    '''Plain documentation.'''\n    pass",
         1,
     );
-    assert!(doc.hover(pos(3, 9)).is_none());
+    assert!(doc.hover(pos(3, 9), &MarkupKind::PlainText).is_none());
     assert_eq!(hover_text(&doc, 2, 4), "def f():");
     assert_eq!(hover_text(&doc, 5, 4), "def g():\n\nPlain documentation.");
 }
@@ -344,8 +419,8 @@ def f(n: uint256):
     assert!(hover_text(&doc, 5, 17).contains("chain.id: uint256"));
     assert!(hover_text(&doc, 6, 14).contains("tx.origin: address"));
     assert!(hover_text(&doc, 6, 24).contains("self.balance: uint256"));
-    assert!(doc.hover(pos(2, 16)).is_none());
-    assert!(doc.hover(pos(2, 12)).is_none());
+    assert!(doc.hover(pos(2, 16), &MarkupKind::PlainText).is_none());
+    assert!(doc.hover(pos(2, 12), &MarkupKind::PlainText).is_none());
 }
 
 #[test]
@@ -364,11 +439,35 @@ def k():
     );
     assert!(hover_text(&doc, 1, 11).starts_with("def f("));
     assert!(hover_text(&doc, 1, 24).starts_with("def f("));
-    assert!(doc.hover(pos(1, 15)).is_none());
-    assert!(doc.hover(pos(1, 36)).is_none());
-    assert!(doc.hover(pos(3, 12)).is_none());
-    assert!(doc.hover(pos(3, 31)).is_none());
+    assert!(doc.hover(pos(1, 15), &MarkupKind::PlainText).is_none());
+    assert!(doc.hover(pos(1, 36), &MarkupKind::PlainText).is_none());
+    assert!(doc.hover(pos(3, 12), &MarkupKind::PlainText).is_none());
+    assert!(doc.hover(pos(3, 31), &MarkupKind::PlainText).is_none());
     assert_eq!(hover_text(&doc, 5, 16), "balance: uint256");
     assert!(hover_text(&doc, 8, 11).contains("Deprecated"));
-    assert!(doc.hover(pos(100, 0)).is_none());
+    assert!(doc.hover(pos(100, 0), &MarkupKind::PlainText).is_none());
+}
+
+#[test]
+fn markdown_hover_blocks() {
+    let doc = Document::open(
+        "def f():\n    \"\"\"@notice Check [link](demo) <value>.\"\"\"\n    raw_call(msg.sender, msg.data)",
+        1,
+    );
+    let markdown = |line, col| {
+        let hover = doc.hover(pos(line, col), &MarkupKind::Markdown).unwrap();
+        let lsp_types::HoverContents::Markup(content) = hover.contents else {
+            panic!("expected hover markup")
+        };
+        content.value
+    };
+    assert!(markdown(0, 4).contains(r"Check \[link\](demo) \<value\>."));
+    assert!(markdown(2, 4).starts_with("```vyper\nraw_call(\n    to: address,\n    data: Bytes,"));
+    assert!(markdown(2, 13).contains("```vyper\nmsg.sender: address\nmsg.value: uint256"));
+    assert_eq!(
+        hover_format(
+            &json!({"capabilities":{"textDocument":{"hover":{"contentFormat":["plaintext","markdown"]}}}})
+        ),
+        MarkupKind::PlainText
+    );
 }

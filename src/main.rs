@@ -6,7 +6,7 @@ use analysis::{Access, Document, LEGEND};
 use lsp_server::{Connection, ErrorCode, Message, Response};
 use lsp_types::{
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DocumentHighlightKind, Position, TextDocumentSyncKind,
+    DocumentHighlightKind, MarkupKind, Position, TextDocumentSyncKind,
 };
 
 use serde_json::{Value, json};
@@ -41,7 +41,20 @@ fn notify(docs: &mut Docs, method: &str, params: Value) -> serde_json::Result<()
     Ok(())
 }
 
-fn query(docs: &Docs, method: &str, p: &Value) -> Result<Value, ErrorCode> {
+fn hover_format(init: &Value) -> MarkupKind {
+    init.pointer("/capabilities/textDocument/hover/contentFormat")
+        .and_then(Value::as_array)
+        .and_then(|formats| {
+            formats.iter().find_map(|format| match format.as_str()? {
+                "markdown" => Some(MarkupKind::Markdown),
+                "plaintext" => Some(MarkupKind::PlainText),
+                _ => None,
+            })
+        })
+        .unwrap_or(MarkupKind::PlainText)
+}
+
+fn query(docs: &Docs, method: &str, p: &Value, format: &MarkupKind) -> Result<Value, ErrorCode> {
     if !matches!(
         method,
         "textDocument/definition"
@@ -64,7 +77,7 @@ fn query(docs: &Docs, method: &str, p: &Value) -> Result<Value, ErrorCode> {
     let pos: Position =
         serde_json::from_value(p["position"].clone()).map_err(|_| ErrorCode::InvalidParams)?;
     if method == "textDocument/hover" {
-        return Ok(json!(doc.hover(pos)));
+        return Ok(json!(doc.hover(pos, format)));
     }
     let sites = doc.occurrences(pos);
     let mut other_sites = sites
@@ -109,7 +122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let (conn, io) = Connection::stdio();
-    conn.initialize(json!({
+    let init = conn.initialize(json!({
         "positionEncoding": "utf-16",
         "textDocumentSync": { "openClose": true, "change": TextDocumentSyncKind::INCREMENTAL },
         "definitionProvider": true,
@@ -121,6 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "full": true
         }
     }))?;
+    let format = hover_format(&init);
     let mut docs = Docs::new();
     for msg in &conn.receiver {
         match msg {
@@ -128,7 +142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if conn.handle_shutdown(&r)? {
                     break;
                 }
-                let response = match query(&docs, &r.method, &r.params) {
+                let response = match query(&docs, &r.method, &r.params, &format) {
                     Ok(result) => Response::new_ok(r.id, result),
                     Err(code) => {
                         Response::new_err(r.id, code as i32, format!("{code:?}: {}", r.method))

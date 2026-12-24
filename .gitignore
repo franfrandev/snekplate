@@ -2,3 +2,5 @@
 /.idea/
 # Local prebuilt server; releases ship it with notices from CI.
 /bin/
+
+/dist/

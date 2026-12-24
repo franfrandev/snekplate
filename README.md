@@ -4,7 +4,7 @@ A standalone, single-document Vyper navigation server written in Rust. This is a
 
 ## Try it in IntelliJ IDEA 2026.3
 
-1. Download the Linux x86-64 archive from the GitHub releases page and extract it, or build from source below. Run `./snekplate --version` to check the binary.
+1. Download the ZIP for your operating system and CPU from [GitHub Releases](https://github.com/franfrandev/snekplate/releases) and verify it against the matching `.sha256` file. Extract it and run `./snekplate --version` (Windows PowerShell uses `.\snekplate.exe --version`).
 2. Open the extracted folder as a project. Under **Settings → Languages & Frameworks → Language Servers**, temporarily disable competing Vyper server mappings for this project.
 3. Add a server named **Snekplate**. Select the absolute path to the executable, use stdio and keep the default `--stdio`. Add separate patterns `*.vy` and `*.vyi`.
 4. Open [examples/counter.vy](examples/counter.vy). Put the caret inside `balance` on line 8. Go to Definition should land on the name on line 3. Find References from line 8 should show the three other usages on lines 7, 12 and 13 when the declaration is excluded. Each function has its own `amount` parameter. Selecting either should exclude the other function's occurrences.
@@ -12,6 +12,10 @@ A standalone, single-document Vyper navigation server written in Rust. This is a
 6. Open [examples/natspec.vy](examples/natspec.vy). Hover over `_quote` in the last line to see the signature and NatSpec. Hover over `amount` in `return amount + self.fee` to see its parameter documentation.
 
 The API supports semantic tokens. The exact colors and automatic highlighting depend on client settings and theme. A TextMate bundle can still provide baseline syntax colors. IntelliJ setup is documented at https://www.jetbrains.com/help/idea/language-servers.html. The server was tested at the protocol level, not in the IDE.
+
+### Optional IntelliJ colors
+
+Snekplate marks immutables as read-only instance fields and constants as static read-only fields. IntelliJ Dark uses purple for both and italicizes constants. For teal instance fields and italic purple constants, import [Snekplate Dark](editor/Snekplate-Dark.icls) under **Settings → Editor → Color Scheme → Import Scheme**. This changes the shared instance field color, including ordinary fields and other languages that inherit it.
 
 ## Build and test
 
@@ -27,7 +31,13 @@ Select `target/release/snekplate` (or `snekplate.exe`) in the editor.
 
 ## Releases
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`. It builds a static binary with `cargo build --release --locked --target x86_64-unknown-linux-musl` and attaches an archive to a GitHub release. The archive contains the binary, this README and a `notices/` folder with the licenses of the linked crates, the Rust standard library and musl, collected by `scripts/collect-notices.py`.
+Pushing a tag matching the package version (for example `v0.1.0`) runs [the release workflow](.github/workflows/release.yml). It tests and packages each target and publishes one release once all builds pass. Each `snekplate-vVERSION-TARGET.zip` contains the executable at its root, this README, examples, the optional editor scheme and third-party notices. The companion `.zip.sha256` covers the entire archive.
+
+| Platform | x86-64 | ARM64 |
+| --- | --- | --- |
+| Linux (static) | `x86_64-unknown-linux-musl` | `aarch64-unknown-linux-musl` |
+| macOS | `x86_64-apple-darwin` | `aarch64-apple-darwin` |
+| Windows | `x86_64-pc-windows-msvc` | `aarch64-pc-windows-msvc` |
 
 ## What works
 
@@ -35,7 +45,7 @@ Pushing a `v*` tag runs `.github/workflows/release.yml`. It builds a static bina
 - Hover shows the resolved declaration and [Vyper NatSpec](https://docs.vyperlang.org/en/stable/natspec.html) from a body docstring or adjacent tagged `#` comments. Parameter hovers select the matching `@param` entry.
 - Builtin hovers show signatures, return types, usage restrictions and deprecation notes. Hover over `msg` to list its members or `sender` to see the type and meaning of `msg.sender`. The reference targets Vyper 0.4.3 regardless of the file pragma. Generic signatures describe possible results without inferring the types of individual calls.
 - Go to Definition and Find References skip the occurrence under the caret. References include the declaration when requested from a usage. Document highlights distinguish reads from declarations and writes. Compound assignments are marked as writes.
-- Full semantic tokens for recognized language elements and resolved names. Built-in types, function calls, environment values such as `msg.sender` and `block.timestamp`, and common constants carry the `defaultLibrary` modifier.
+- Full semantic tokens for recognized language elements and resolved names. Constants use the static, read-only property style at both declarations and references. Built-in types, function calls, environment values such as `msg.sender` and `block.timestamp`, and common constants carry the `defaultLibrary` modifier.
 - Local variables, parameters, loop bindings, state variables, constants, immutable names, and internal calls. Basic members of explicitly named structs, interfaces, flags and events.
 
 ## Design

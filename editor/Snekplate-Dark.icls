@@ -1,0 +1,9 @@
+<scheme name="Snekplate Dark" version="142" parent_scheme="Dark">
+  <attributes>
+    <option name="DEFAULT_INSTANCE_FIELD">
+      <value>
+        <option name="FOREGROUND" value="61C5BA" />
+      </value>
+    </option>
+  </attributes>
+</scheme>

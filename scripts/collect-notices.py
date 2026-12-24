@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Collect third-party notices for a statically linked release binary.
+"""Collect third-party notices for a release binary.
 
-Usage: collect-notices.py TARGET OUT_DIR MUSL_COPYRIGHT
+Usage: collect-notices.py TARGET OUT_DIR
 
 Copies the license files of every crate linked into the binary (proc macros
 and build-only dependencies are skipped), the Rust standard library notices
-from the active toolchain, and the given musl COPYRIGHT file.
+from the active toolchain, and the musl COPYRIGHT for static Linux builds.
 """
 import json
 import pathlib
@@ -34,7 +34,7 @@ def linked_packages(target):
 
 
 def main():
-    target, out, musl = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+    target, out = sys.argv[1], pathlib.Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
     for pkg in linked_packages(target):
         root = pathlib.Path(pkg["manifest_path"]).parent
@@ -47,7 +47,8 @@ def main():
     docs = pathlib.Path(sysroot, "share", "doc", "rust")
     shutil.copy(docs / "COPYRIGHT-library.html", out)
     shutil.copytree(docs / "licenses", out / "licenses", dirs_exist_ok=True)
-    shutil.copy(musl, out / "musl.txt")
+    if target.endswith("-musl"):
+        shutil.copy(pathlib.Path(__file__).with_name("musl-1.2.5-COPYRIGHT"), out / "musl.txt")
 
 
 if __name__ == "__main__":

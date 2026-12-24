@@ -3,35 +3,64 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    branches: [main]
+    paths: [".github/workflows/release.yml", "scripts/**"]
 
 permissions:
-  contents: write
-
-env:
-  TARGET: x86_64-unknown-linux-musl
-  # The musl version bundled with the Rust musl target.
-  MUSL_VERSION: 1.2.5
+  contents: read
 
 jobs:
-  linux:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ env.TARGET }}
-      - run: cargo test --locked
+          targets: ${{ matrix.target }}
+      - run: cargo test --locked --target "$TARGET"
       - run: cargo build --release --locked --target "$TARGET"
-      - name: Package
-        run: |
-          name="snekplate-${GITHUB_REF_NAME}-${TARGET}"
-          mkdir -p "dist/$name"
-          curl -fsSL "https://git.musl-libc.org/cgit/musl/plain/COPYRIGHT?h=v${MUSL_VERSION}" -o musl-COPYRIGHT
-          python3 scripts/collect-notices.py "$TARGET" "dist/$name/notices" musl-COPYRIGHT
-          cp "target/$TARGET/release/snekplate" README.md "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
-      - name: Publish
+      - run: python scripts/package.py "$TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: snekplate-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: snekplate-*
+          merge-multiple: true
+          path: dist
+      - name: Verify and publish all platforms
+        working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --generate-notes dist/*.tar.gz dist/*.sha256
+        run: |
+          sha256sum --check --strict *.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.zip *.sha256

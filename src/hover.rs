@@ -105,7 +105,7 @@ fn natspec(lines: Vec<&str>, parameter: Option<&str>) -> String {
     entries.join("\n")
 }
 
-pub fn describe(lines: &Lines, decl: &Site, range: Range) -> Hover {
+pub fn describe(lines: &Lines, decl: &Site) -> Documentation {
     let pos = decl.range.start;
     let line = pos.line as usize;
     let parameter = (decl.role == Role::Parameter).then(|| {
@@ -124,7 +124,7 @@ pub fn describe(lines: &Lines, decl: &Site, range: Range) -> Hover {
         }
     }
     let end = statement_end(lines, start);
-    let mut value = lines[start..=end]
+    let signature = lines[start..=end]
         .iter()
         .map(|l| code(l))
         .filter(|s| !s.is_empty())
@@ -138,20 +138,108 @@ pub fn describe(lines: &Lines, decl: &Site, range: Range) -> Hover {
     ) {
         docs.extend(body_docs(lines, end, lines[start].indent));
     }
-    let description = natspec(docs, parameter);
-    if !description.is_empty() {
-        value.push_str("\n\n");
-        value.push_str(&description);
+    Documentation {
+        builtin: None,
+        signature,
+        description: natspec(docs, parameter),
     }
-    plaintext(value, range)
 }
 
-pub fn plaintext(value: String, range: Range) -> Hover {
-    Hover {
-        contents: HoverContents::Markup(MarkupContent {
-            kind: MarkupKind::PlainText,
-            value,
-        }),
-        range: Some(range),
+pub struct Documentation {
+    builtin: Option<&'static str>,
+    signature: String,
+    description: String,
+}
+
+impl Documentation {
+    pub fn builtin(
+        category: &'static str,
+        signature: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        Self {
+            builtin: Some(category),
+            signature: signature.into(),
+            description: description.into(),
+        }
+    }
+
+    pub fn render(self, kind: &MarkupKind, range: Range) -> Hover {
+        let value = match kind {
+            MarkupKind::Markdown => self.markdown(),
+            MarkupKind::PlainText => {
+                let mut value = match self.builtin {
+                    Some(category) => format!("Vyper builtin {category}\n{}", self.signature),
+                    None => self.signature,
+                };
+                if !self.description.is_empty() {
+                    value.push_str("\n\n");
+                    value.push_str(&self.description);
+                }
+                value
+            }
+        };
+        Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: kind.clone(),
+                value,
+            }),
+            range: Some(range),
+        }
+    }
+
+    fn markdown(&self) -> String {
+        // IntelliJ extracts a leading fenced block as the definition.
+        let mut signature = self.signature.clone();
+        if self.builtin == Some("function") && signature.len() > 76 {
+            signature = signature
+                .replacen('(', "(\n    ", 1)
+                .replace(", ", ",\n    ")
+                .replacen(')', "\n)", 1);
+        }
+        let mut blocks = vec![format!("```vyper\n{signature}\n```")];
+        if let Some(category) = self.builtin {
+            blocks.push(format!("**Vyper builtin {category}**"));
+            if category == "environment" {
+                blocks.push(format!("```vyper\n{}\n```", self.description));
+            } else {
+                blocks.extend(self.description.lines().map(escape));
+            }
+        } else {
+            blocks.extend(self.description.lines().map(markdown_entry));
+        }
+        blocks.join("\n\n")
+    }
+}
+
+// Treat source comments as text, especially links, images and HTML.
+fn escape(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if "\\`*_{}[]<>#!|~".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn markdown_entry(line: &str) -> String {
+    let (tag, body) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let body = body.trim_start();
+    match tag {
+        "@notice" => escape(body),
+        "@dev" => format!("**Developer notes** — {}", escape(body)),
+        "@return" | "@returns" => format!("**Returns** — {}", escape(body)),
+        "@param" => {
+            let (name, text) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+            if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                format!("**Parameter** `{name}` — {}", escape(text))
+            } else {
+                escape(line)
+            }
+        }
+        _ if tag.starts_with('@') => format!("**{}** {}", escape(tag), escape(body)),
+        _ => escape(line),
     }
 }
