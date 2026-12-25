@@ -40,8 +40,14 @@ fn check_navigation(capabilities: Value, format: &str) {
         if id == 0 {
             return Value::Null;
         }
-        let Some(Message::Response(response)) = Message::read(&mut out).unwrap() else {
-            panic!("expected a response")
+        let response = loop {
+            match Message::read(&mut out).unwrap() {
+                Some(Message::Response(response)) => break response,
+                Some(Message::Notification(n)) if n.method == "textDocument/publishDiagnostics" => {
+                    continue;
+                }
+                other => panic!("expected a response, got {other:?}"),
+            }
         };
         assert_eq!(response.id, id.into());
         assert!(response.error.is_none(), "{:?}", response.error);
@@ -325,4 +331,194 @@ fn check_navigation(capabilities: Value, format: &str) {
     send(9, "shutdown", Value::Null);
     send(0, "exit", Value::Null);
     assert!(child.wait().unwrap().success());
+}
+
+fn run_session(
+    pull: bool,
+    exercise: impl FnOnce(&mut dyn FnMut(i32, &str, Value)),
+) -> Vec<Message> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_snekplate"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut send = |id: i32, method: &str, params: Value| {
+        let message = if id == 0 {
+            Message::Notification(Notification::new(method.into(), params))
+        } else {
+            Message::Request(Request::new(id.into(), method.into(), params))
+        };
+        message.write(&mut input).unwrap();
+    };
+    let capabilities = if pull {
+        json!({"textDocument":{"diagnostic":{}},"workspace":{"diagnostics":{"refreshSupport":true}}})
+    } else {
+        json!({})
+    };
+    send(1, "initialize", json!({"capabilities":capabilities}));
+    send(0, "initialized", json!({}));
+    exercise(&mut send);
+    send(4, "shutdown", Value::Null);
+    send(0, "exit", Value::Null);
+    drop(input);
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut messages = vec![];
+    while let Some(m) = Message::read(&mut output).unwrap() {
+        messages.push(m);
+    }
+    assert!(child.wait().unwrap().success());
+    messages
+}
+
+// Send the same sequence to clients with and without pull diagnostics. No
+// response is expected for a stale change or an invalid incremental edit.
+fn diagnostics_session(pull: bool) -> Vec<Message> {
+    run_session(pull, |send| {
+        let uri = "file:///diagnostics.vy";
+        send(
+            0,
+            "textDocument/didOpen",
+            json!({"textDocument":{
+                "uri":uri,"languageId":"vyper","version":4,"text":"def f():\n    return self.missing"
+            }}),
+        );
+        if pull {
+            send(
+                2,
+                "textDocument/diagnostic",
+                json!({"textDocument":{"uri":uri}}),
+            );
+        }
+        for (version, line) in [(3, 1), (5, 99), (6, 1)] {
+            send(
+                0,
+                "textDocument/didChange",
+                json!({
+                    "textDocument":{"uri":uri,"version":version},
+                    "contentChanges":[{"range":{"start":{"line":line,"character":16},"end":{"line":line,"character":23}},"text":"balance"}]
+                }),
+            );
+        }
+        if pull {
+            send(
+                3,
+                "textDocument/diagnostic",
+                json!({"textDocument":{"uri":uri}}),
+            );
+        }
+        send(
+            0,
+            "textDocument/didClose",
+            json!({"textDocument":{"uri":uri}}),
+        );
+    })
+}
+
+#[test]
+fn push_diagnostics_follow_accepted_versions_and_clear_on_close() {
+    let messages = diagnostics_session(false);
+    let [
+        Message::Response(init),
+        Message::Notification(open),
+        Message::Notification(edit),
+        Message::Notification(close),
+        Message::Response(_),
+    ] = messages.as_slice()
+    else {
+        panic!("unexpected protocol messages: {messages:?}")
+    };
+    assert!(init.result.as_ref().unwrap()["capabilities"]["diagnosticProvider"].is_null());
+    for report in [open, edit, close] {
+        assert_eq!(report.method, "textDocument/publishDiagnostics");
+        assert_eq!(report.params["uri"], "file:///diagnostics.vy");
+    }
+    assert_eq!(open.params["version"], 4);
+    let issue = &open.params["diagnostics"][0];
+    assert_eq!(issue["source"], "snekplate");
+    assert_eq!(issue["severity"], 1);
+    assert_eq!(issue["code"], "unknown-member");
+    assert_eq!(
+        issue["range"],
+        json!({"start":{"line":1,"character":16},"end":{"line":1,"character":23}})
+    );
+    assert_eq!(edit.params["version"], 6);
+    assert_eq!(edit.params["diagnostics"], json!([]));
+    assert_eq!(close.params["diagnostics"], json!([]));
+}
+
+#[test]
+fn pull_diagnostics_are_full_reports_without_duplicate_push_notifications() {
+    let results: Vec<_> = diagnostics_session(true)
+        .into_iter()
+        .map(|message| {
+            let Message::Response(r) = message else {
+                panic!("unexpected {message:?}")
+            };
+            assert!(r.error.is_none());
+            r.result.unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(results.len(), 4);
+    assert_eq!(
+        results[0]["capabilities"]["diagnosticProvider"]["interFileDependencies"],
+        true
+    );
+    assert_eq!(results[1]["kind"], "full");
+    assert_eq!(results[1]["items"][0]["code"], "unknown-member");
+    assert_eq!(results[2], json!({"kind":"full","items":[]}));
+}
+
+#[test]
+fn diagnostics_update_importers_when_a_module_changes() {
+    let contract = "file:///contracts/main.vy";
+    let module = "file:///contracts/lib.vy";
+    for pull in [false, true] {
+        let messages = run_session(pull, |send| {
+            for (uri, text) in [
+                (module, "amount: uint256"),
+                (contract, "import lib\ndef f():\n    return lib.value"),
+            ] {
+                send(
+                    0,
+                    "textDocument/didOpen",
+                    json!({"textDocument":{
+                        "uri":uri,"languageId":"vyper","text":text,"version":1
+                    }}),
+                );
+            }
+            send(
+                0,
+                "textDocument/didChange",
+                json!({
+                    "textDocument":{"uri":module,"version":2},
+                    "contentChanges":[{"text":"value: uint256"}]
+                }),
+            );
+        });
+        if pull {
+            let [
+                Message::Response(_),
+                Message::Request(refresh),
+                Message::Response(_),
+            ] = messages.as_slice()
+            else {
+                panic!("unexpected messages: {messages:?}")
+            };
+            assert_eq!(refresh.method, "workspace/diagnostic/refresh");
+        } else {
+            let reports: Vec<_> = messages
+                .iter()
+                .filter_map(|m| match m {
+                    Message::Notification(n) if n.params["uri"] == contract => {
+                        Some(&n.params["diagnostics"])
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reports.len(), 2);
+            assert_eq!(reports[0][0]["code"], "unknown-member");
+            assert_eq!(reports[1], &json!([]));
+        }
+    }
 }

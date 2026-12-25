@@ -310,6 +310,25 @@ impl Workspace {
         self.open.get(uri)
     }
 
+    /// Include unresolved imports so opening a new, unsaved module clears
+    /// warnings in its callers. Only relink buffers with a matching leaf.
+    pub fn importers(&self, uri: &str) -> Vec<String> {
+        let Some(file) = path(uri) else { return vec![] };
+        let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
+            return vec![];
+        };
+        self.open
+            .iter()
+            .filter(|(other, doc)| {
+                other.as_str() != uri
+                    && doc
+                        .imports()
+                        .any(|i| i.path.last().is_some_and(|s| s == stem))
+            })
+            .map(|(uri, _)| uri.clone())
+            .collect()
+    }
+
     fn declaration<'a>(&'a self, uri: &'a str, pos: Position) -> Option<(&'a str, Range)> {
         let doc = self.document(uri);
         let (target, sites) = match doc.symbol(pos) {
