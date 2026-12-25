@@ -1,6 +1,7 @@
 mod analysis;
 mod builtins;
 mod hover;
+mod libraries;
 mod syntax;
 mod workspace;
 use analysis::{Access, Document, LEGEND};

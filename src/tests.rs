@@ -906,6 +906,11 @@ fn request(ws: &mut Workspace, uri: &str, position: Position, method: &str) -> V
     ).unwrap()
 }
 
+/// A workspace that ignores the PATH and VIRTUAL_ENV this test process inherited.
+fn workspace(init: &Value) -> Workspace {
+    Workspace::configure(init, libraries::Environment::default())
+}
+
 fn project_uri(file: &str) -> String {
     let dir = std::env::temp_dir().join(format!("snekplate buffers {}", std::process::id()));
     url::Url::from_file_path(dir.join(file))
@@ -1064,7 +1069,7 @@ fn workspace_search_and_open_buffer_precedence() {
         "from modules import math\nexports: math.add",
     )
     .unwrap();
-    let mut ws = Workspace::new(&json!({"workspaceFolders":[{"uri":uri("")}]}));
+    let mut ws = workspace(&json!({"workspaceFolders":[{"uri":uri("")}]}));
     let source = "import modules.math as m\ndef f():\n    m.add()";
     let p = at(source, "m.$add");
     ws.open(main.clone(), Document::open(source, 1));
@@ -1161,7 +1166,7 @@ fn scoreboard_example_navigates_unopened_modules_and_interface() {
             .unwrap()
             .to_string()
     };
-    let mut ws = Workspace::new(&json!({"rootUri":uri("")}));
+    let mut ws = workspace(&json!({"rootUri":uri("")}));
     let main = uri("scoreboard.vy");
     let ledger = uri("lib/ledger.vy");
     let source = include_str!("../examples/multi_file/scoreboard.vy");
@@ -1460,7 +1465,7 @@ fn completion_follows_imports_and_unsaved_module_edits() {
             .unwrap()
             .to_string()
     };
-    let mut ws = Workspace::new(&json!({"rootUri":uri("")}));
+    let mut ws = workspace(&json!({"rootUri":uri("")}));
     let main = uri("scoreboard.vy");
     let ledger = uri("lib/ledger.vy");
     let names = |ws: &mut Workspace, marked: &str| {
@@ -1529,7 +1534,7 @@ fn scoreboard_implementation_is_found_from_an_unopened_contract() {
             .unwrap()
             .to_string()
     };
-    let mut ws = Workspace::new(&json!({"rootUri":uri("")}));
+    let mut ws = workspace(&json!({"rootUri":uri("")}));
     let api = uri("interfaces/IScoreboard.vyi");
     let main = uri("scoreboard.vy");
     let interface = include_str!("../examples/multi_file/interfaces/IScoreboard.vyi");
@@ -1701,4 +1706,216 @@ fn module_interface_usages_are_deduplicated_and_skip_private_members() {
         locations(request(&mut ws, &api, method, "references")),
         [(other, at(implementation, "def $ping"))]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Libraries
+// ---------------------------------------------------------------------------
+
+/// A fresh directory under the system temp dir, removed when dropped.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("snekplate {name} {} {nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn write(&self, file: &str, text: &str) -> String {
+        let path = self.0.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        self.uri(file)
+    }
+
+    fn uri(&self, file: &str) -> String {
+        url::Url::from_file_path(self.0.join(file))
+            .unwrap()
+            .to_string()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const SITE: &str = ".venv/lib/python3.12/site-packages";
+const IERC20: &str = "def transfer(receiver: address, amount: uint256) -> bool:\n    ...";
+
+#[test]
+fn imports_reach_installed_packages_and_the_standard_library() {
+    let dir = Scratch::new("site-packages");
+    let math = dir.write(
+        &format!("{SITE}/snekmate/utils/math.vy"),
+        "@internal\n@pure\ndef _mul_div(x: uint256, y: uint256) -> uint256:\n    return x * y",
+    );
+    let erc20 = dir.write(
+        &format!("{SITE}/vyper/builtins/interfaces/IERC20.vyi"),
+        IERC20,
+    );
+    // The project's own copy wins over an installed one with the same path.
+    dir.write(
+        &format!("{SITE}/project/constants.vy"),
+        "WAD: constant(uint256) = 2",
+    );
+    let constants = dir.write("project/constants.vy", "WAD: constant(uint256) = 1");
+    let source = "from snekmate.utils import math\nfrom ethereum.ercs import IERC20\nfrom project import constants as c\n@external\ndef f(t: IERC20) -> uint256:\n    extcall t.transfer(msg.sender, c.WAD)\n    return math._mul_div(1, c.WAD)";
+    let main = dir.write("project/main.vy", source);
+    let mut ws = workspace(&json!({"rootUri":dir.uri("")}));
+    ws.open(main.clone(), Document::open(source, 1));
+    for (usage, uri, start) in [
+        ("import $math", &math, Position::default()),
+        ("math.$_mul_div", &math, pos(2, 4)),
+        ("import $IERC20", &erc20, Position::default()),
+        ("t.$transfer", &erc20, pos(0, 4)),
+        ("c.$WAD)\n", &constants, pos(0, 0)),
+    ] {
+        let d = request(&mut ws, &main, at(source, usage), "definition");
+        assert_eq!(d["uri"], *uri, "{usage}");
+        assert_eq!(d["range"]["start"], json!(start), "{usage}");
+    }
+    let hover = request(&mut ws, &main, at(source, "math.$_mul_div"), "hover");
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("def _mul_div(")
+    );
+
+    let names = |ws: &mut Workspace, marked: &str| {
+        complete_in(ws, &main, marked)
+            .into_iter()
+            .map(|i| i["label"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&mut ws, "from snekmate.u$"), ["utils"]);
+    assert_eq!(names(&mut ws, "from snekmate.utils import m$"), ["math"]);
+    assert_eq!(names(&mut ws, "from ethe$"), ["ethereum"]);
+    assert_eq!(names(&mut ws, "from ethereum.e$"), ["ercs"]);
+    assert_eq!(names(&mut ws, "from ethereum.ercs import IE$"), ["IERC20"]);
+}
+
+#[test]
+fn installed_packages_are_read_but_never_scanned_or_renamed() {
+    let dir = Scratch::new("installed");
+    let lib = dir.write(
+        &format!("{SITE}/token_lib/base.vy"),
+        "def mint():\n    pass",
+    );
+    // A non-dot virtualenv folder is still recognised by its pyvenv.cfg.
+    dir.write("env/pyvenv.cfg", "home = /usr/bin");
+    dir.write(
+        "env/lib/python3.12/site-packages/copy/base.vy",
+        "from token_lib import base\ndef f():\n    base.mint()",
+    );
+    let source = "from token_lib import base\ndef run():\n    base.mint()";
+    let main = dir.write("main.vy", source);
+    let other = dir.write(
+        "other.vy",
+        "import token_lib.base as b\ndef g():\n    b.mint()",
+    );
+    let mut ws = workspace(&json!({"rootUri":dir.uri("")}));
+    ws.open(main.clone(), Document::open(source, 1));
+    let p = at(source, "base.$mint");
+    let refs = request(&mut ws, &main, p, "references");
+    let files: Vec<_> = refs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, [lib.as_str(), other.as_str()]);
+    assert_eq!(
+        rename(&mut ws, &main, p, "issue").unwrap_err(),
+        "The declaration is in a library outside the project"
+    );
+}
+
+#[test]
+fn search_paths_editable_installs_and_the_vyper_on_path() {
+    let dir = Scratch::new("search paths");
+    // The project is one folder of the scratch dir, so siblings are outside it.
+    let project = |file: &str| format!("project/{file}");
+    dir.write(
+        &project("vendor/oz/access.vy"),
+        "OWNER: constant(address) = empty(address)",
+    );
+    dir.write("shared/libs/units.vy", "WEI: constant(uint256) = 1");
+    dir.write("elsewhere/common/util.vy", "def help():\n    pass");
+    dir.write(
+        &project(&format!("{SITE}/_editable_common.pth")),
+        "# editable\nimport _virtualenv\n../../../../../elsewhere\n",
+    );
+    // A pipx or `uv tool` install: the script's #! line names the environment's python.
+    let tool = dir.0.join("tools/vyper");
+    let erc20 = dir.write(
+        "tools/vyper/lib/python3.13/site-packages/vyper/builtins/interfaces/IERC20.vyi",
+        IERC20,
+    );
+    // The scratch path has spaces, so this is the shell trampoline pip and uv write then.
+    let python = tool.join("bin/python");
+    let trampoline = format!(
+        "#!/bin/sh\n'''exec' \"{}\" \"$0\" \"$@\"\n' '''\nimport sys\n",
+        python.display()
+    );
+    dir.write("bin/vyper", &trampoline);
+    let source = "from oz import access\nfrom libs import units\nfrom common import util\nfrom ethereum.ercs import IERC20\nX: constant(address) = access.OWNER\nY: constant(uint256) = units.WEI\ndef f():\n    util.help()";
+    let main = dir.write(&project("main.vy"), source);
+    let shared = dir.0.join("shared").display().to_string();
+    let init = json!({
+        "rootUri": dir.uri("project"),
+        "initializationOptions": {"searchPaths": ["vendor", shared]},
+    });
+    let env = libraries::Environment {
+        virtual_env: None,
+        path: Some(dir.0.join("bin").into_os_string()),
+    };
+    let mut ws = Workspace::configure(&init, env);
+    ws.open(main.clone(), Document::open(source, 1));
+    for (usage, uri) in [
+        ("import $access", dir.uri(&project("vendor/oz/access.vy"))),
+        ("access.$OWNER", dir.uri(&project("vendor/oz/access.vy"))),
+        ("units.$WEI", dir.uri("shared/libs/units.vy")),
+        ("util.$help", dir.uri("elsewhere/common/util.vy")),
+        ("import $IERC20", erc20),
+    ] {
+        let d = request(&mut ws, &main, at(source, usage), "definition");
+        assert_eq!(d["uri"], uri, "{usage}");
+    }
+    // A search path inside the project is part of it. Libraries outside it are not.
+    assert!(rename(&mut ws, &main, at(source, "access.$OWNER"), "ADMIN").is_ok());
+    for usage in ["units.$WEI", "util.$help"] {
+        assert_eq!(
+            rename(&mut ws, &main, at(source, usage), "other").unwrap_err(),
+            "The declaration is in a library outside the project",
+            "{usage}"
+        );
+    }
+}
+
+#[test]
+fn a_virtualenv_created_after_startup_is_found() {
+    let dir = Scratch::new("late venv");
+    let source = "from snekmate.auth import ownable\nuses: ownable";
+    let main = dir.write("main.vy", source);
+    let mut ws = workspace(&json!({"rootUri":dir.uri("")}));
+    ws.open(main.clone(), Document::open(source, 1));
+    let p = at(source, "uses: $ownable");
+    assert!(request(&mut ws, &main, p, "definition").is_null());
+    let ownable = dir.write(
+        &format!("{SITE}/snekmate/auth/ownable.vy"),
+        "owner: public(address)",
+    );
+    // Failed imports retry discovery at most every few seconds.
+    assert!(request(&mut ws, &main, p, "definition").is_null());
+    ws.expire_libraries();
+    assert_eq!(request(&mut ws, &main, p, "definition")["uri"], ownable);
 }
