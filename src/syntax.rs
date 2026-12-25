@@ -41,6 +41,8 @@ pub struct Line {
     pub raw: String,
     pub tokens: Vec<Token>,
     pub indent: usize,
+    // Column of a string opened on this line without its closing quote.
+    pub unclosed_string: Option<u32>,
     before: State,
     after: State,
 }
@@ -57,6 +59,10 @@ impl Line {
 
     pub fn in_triple_string(&self) -> bool {
         self.before.triple.is_some()
+    }
+
+    pub fn ends_in_triple_string(&self) -> bool {
+        self.after.triple.is_some()
     }
 
     pub fn continued(&self) -> bool {
@@ -106,6 +112,7 @@ fn lex(raw: &str, before: State) -> Line {
         .map(|c| if c == '\t' { 8 } else { 1 })
         .sum();
     let mut tokens: Vec<Token> = vec![];
+    let mut unclosed_string = None;
     let mut state = before;
     state.continued = false;
     let mut rest = raw.strip_suffix('\r').unwrap_or(raw);
@@ -117,6 +124,7 @@ fn lex(raw: &str, before: State) -> Line {
             let quote = state.triple.unwrap_or(c);
             let triple = if quote == '\'' { "'''" } else { "\"\"\"" };
             if state.triple.is_none() {
+                unclosed_string = Some(col);
                 if rest.starts_with(triple) {
                     state.triple = Some(quote);
                     rest = &rest[3..];
@@ -127,6 +135,7 @@ fn lex(raw: &str, before: State) -> Line {
             while let Some(next) = rest.chars().next() {
                 if state.triple.is_some() && rest.starts_with(triple) {
                     state.triple = None;
+                    unclosed_string = None;
                     rest = &rest[3..];
                     break;
                 }
@@ -136,6 +145,7 @@ fn lex(raw: &str, before: State) -> Line {
                         rest = &rest[escaped.len_utf8()..];
                     }
                 } else if state.triple.is_none() && next == quote {
+                    unclosed_string = None;
                     break;
                 }
             }
@@ -201,6 +211,7 @@ fn lex(raw: &str, before: State) -> Line {
         raw: raw.into(),
         tokens,
         indent,
+        unclosed_string,
         before,
         after: state,
     }

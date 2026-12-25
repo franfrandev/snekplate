@@ -488,6 +488,7 @@ fn typing_a_file_matches_reopening_it_after_every_keystroke() {
     for character in text.chars() {
         buffer.append(&character.to_string());
         let fresh = Document::open(&buffer.text, buffer.version);
+        assert_eq!(buffer.doc.diagnostics(), fresh.diagnostics());
         assert_eq!(
             buffer.doc.tokens(),
             fresh.tokens(),
@@ -1918,4 +1919,150 @@ fn a_virtualenv_created_after_startup_is_found() {
     assert!(request(&mut ws, &main, p, "definition").is_null());
     ws.expire_libraries();
     assert_eq!(request(&mut ws, &main, p, "definition")["uri"], ownable);
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+
+fn issues(source: &str) -> Vec<(String, Position)> {
+    Document::open(source, 1)
+        .diagnostics()
+        .into_iter()
+        .map(|d| {
+            let Some(lsp_types::NumberOrString::String(code)) = d.code else {
+                panic!("missing diagnostic code")
+            };
+            (code, d.range.start)
+        })
+        .collect()
+}
+
+#[test]
+fn syntax_diagnostics_recover_at_later_items_and_ignore_quoted_delimiters() {
+    let source = r#"def broken(x: uint256)
+    value: uint256 =
+    return f("🐍", ]  # )
+def next():
+    return [1, 2
+@external
+def other():
+    return self.missing
+def empty():
+    # still empty"#;
+    assert_eq!(
+        issues(source),
+        [
+            ("missing-colon".into(), at(source, "uint256$)")),
+            ("missing-value".into(), at(source, "uint256 $=")),
+            ("mismatched-close".into(), at(source, "$]")),
+            ("unclosed-delimiter".into(), at(source, "$[1")),
+            ("unknown-member".into(), at(source, "self.$missing")),
+            ("missing-body".into(), at(source, "empty()$:")),
+        ]
+    );
+    let quoted = r#"def valid():
+    """
+(
+    # [ \" fake
+    """
+    s: String[32] = "escaped \" quote ]"
+    return self.balance  # self.unknown
+"#;
+    assert_eq!(issues(quoted), []);
+}
+
+#[test]
+fn string_diagnostics_track_incremental_lexing_and_utf16() {
+    let mut doc = Document::open("def f():\n    return \"🐍\" + 'abc", 1);
+    let diagnostics = doc.diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].range, Range::new(pos(1, 18), pos(1, 19)));
+    doc.change(vec![change(pos(1, 22), pos(1, 22), "'")], 2)
+        .unwrap();
+    assert!(doc.diagnostics().is_empty());
+    doc.change(
+        vec![change(pos(1, 18), pos(1, 23), "\"\"\"open\nnext line")],
+        3,
+    )
+    .unwrap();
+    assert_eq!(
+        doc.diagnostics()[0].range,
+        Range::new(pos(1, 18), pos(1, 21))
+    );
+    doc.change(vec![change(pos(2, 9), pos(2, 9), "\"\"\"")], 4)
+        .unwrap();
+    assert!(doc.diagnostics().is_empty());
+}
+
+#[test]
+fn diagnostics_distinguish_owners_and_parameter_scopes() {
+    let locals = "def f():\n    if True:\n        a: bool = True\n    else:\n        a: bool = False\n        a: uint256 = 1\ndef g():\n    a: uint256 = 2";
+    assert_eq!(
+        issues(locals),
+        [("duplicate-declaration".into(), pos(5, 8))]
+    );
+    let source = "struct A:\n    x: uint256\n    x: bool\nstruct B:\n    x: bool\ndef f(a: uint256, a: uint256):\n    pass\ndef g(a: uint7):\n    pass\ndef f():\n    pass";
+    assert_eq!(
+        issues(source),
+        [
+            ("duplicate-declaration".into(), pos(2, 4)),
+            ("duplicate-parameter".into(), pos(5, 18)),
+            ("invalid-type".into(), pos(7, 9)),
+            ("duplicate-declaration".into(), pos(9, 4)),
+        ]
+    );
+}
+
+#[test]
+fn diagnostics_recheck_unresolved_and_edited_imports() {
+    let mut ws = Workspace::default();
+    let main = project_uri("diagnostics/main.vy");
+    let lib = project_uri("diagnostics/data.vy");
+    ws.open(
+        main.clone(),
+        Document::open("from . import data as db\ndef f():\n    return db.value", 1),
+    );
+    let diagnostics = ws.prepare(&main).unwrap().diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].range, Range::new(pos(0, 14), pos(0, 18)));
+    assert_eq!(
+        diagnostics[0].severity,
+        Some(lsp_types::DiagnosticSeverity::WARNING)
+    );
+    ws.open(lib.clone(), Document::open("value: uint256", 1));
+    assert_eq!(ws.importers(&lib), std::slice::from_ref(&main));
+    assert!(ws.prepare(&main).unwrap().diagnostics().is_empty());
+    ws.buffer(&lib)
+        .unwrap()
+        .change(vec![change(pos(0, 0), pos(0, 5), "other")], 2)
+        .unwrap();
+    assert_eq!(
+        ws.prepare(&main).unwrap().diagnostics()[0].range,
+        Range::new(pos(2, 14), pos(2, 19))
+    );
+    ws.close(&lib);
+    assert_eq!(ws.prepare(&main).unwrap().diagnostics(), diagnostics);
+}
+
+#[test]
+fn valid_examples_have_no_diagnostics() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut ws = Workspace::default();
+    for file in [
+        "counter.vy",
+        "natspec.vy",
+        "multi_file/scoreboard.vy",
+        "multi_file/lib/bonus.vy",
+        "multi_file/lib/ledger.vy",
+        "multi_file/interfaces/IScoreboard.vyi",
+    ] {
+        let path = root.join(file);
+        let uri = url::Url::from_file_path(&path).unwrap().to_string();
+        ws.open(
+            uri.clone(),
+            Document::open(&std::fs::read_to_string(path).unwrap(), 1),
+        );
+        assert_eq!(ws.prepare(&uri).unwrap().diagnostics(), [], "{file}");
+    }
 }

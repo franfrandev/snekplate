@@ -12,6 +12,7 @@ It's alpha software: expect missing features and the occasional wrong result.
 | --- | --- |
 | Go to definition | ✅ Supported |
 | Go to implementation | ✅ Supported |
+| Diagnostics | ✅ Supported |
 | Find references | ✅ Supported |
 | Read/write highlighting | ✅ Supported |
 | Hover with NatSpec and builtin docs | ✅ Supported |
@@ -19,8 +20,6 @@ It's alpha software: expect missing features and the occasional wrong result.
 | Navigation across Vyper modules and interfaces | ✅ Supported |
 | Completion | ✅ Supported |
 | Rename across files | ✅ Supported |
-| Diagnostics | ❌ Not supported |
-| Formatting | ❌ Not supported |
 
 ## Completion
 
@@ -43,6 +42,12 @@ Snekplate follows explicit `implements` clauses for imported and inline interfac
 Snekplate resolves `import` and `from ... import` relative to the importing file, then searches the editor's workspace folders for absolute imports. Leading dots such as `from ..lib import ledger` select a relative path. In each directory, `.vy` takes precedence over `.vyi`. Unsaved buffers override the corresponding files on disk.
 
 Navigation follows direct imports. Snekplate doesn't load JSON ABIs, and it doesn't check whether module initialization or exports are valid.
+
+## Diagnostics
+
+Snekplate checks open files as you type. It flags unmatched brackets and quotes, incomplete headers and assignments, missing bodies, duplicate declarations and parameters, invalid integer and byte widths, and unknown members of `self` and directly imported modules. Unresolved imports produce warnings. Unsaved changes in imported modules count too.
+
+These checks work without compiling the contract. Use the Vyper compiler for full syntax and type checking.
 
 ## Libraries and the standard library
 
@@ -87,4 +92,4 @@ If the problem persists, check the LSP4IJ trace. The initialization response sho
 
 ## Where it's going
 
-The goal is IDE support for Vyper comparable to more established languages, with diagnostics, formatting, and enough error tolerance to explore old contracts without rebuilding their environment.
+The goal is IDE support for Vyper comparable to more established languages, with enough error tolerance to explore old contracts without rebuilding their environment.

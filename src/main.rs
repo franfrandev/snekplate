@@ -5,7 +5,7 @@ mod libraries;
 mod syntax;
 mod workspace;
 use analysis::{Access, Document, LEGEND};
-use lsp_server::{Connection, ErrorCode, Message, Response};
+use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::{
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DocumentHighlightKind, MarkupKind, Position, TextDocumentSyncKind,
@@ -14,31 +14,41 @@ use lsp_types::{
 use serde_json::{Value, json};
 use workspace::Workspace;
 
-fn notify(docs: &mut Workspace, method: &str, params: Value) -> serde_json::Result<()> {
+/// Only accepted updates invalidate diagnostics. A body-only edit does not
+/// change which members are visible to other documents.
+fn notify(
+    docs: &mut Workspace,
+    method: &str,
+    params: Value,
+) -> serde_json::Result<Option<(String, bool)>> {
     match method {
         "textDocument/didOpen" => {
             let d = serde_json::from_value::<DidOpenTextDocumentParams>(params)?.text_document;
             docs.open(d.uri.to_string(), Document::open(&d.text, d.version));
+            Ok(Some((d.uri.to_string(), true)))
         }
         "textDocument/didChange" => {
             let p: DidChangeTextDocumentParams = serde_json::from_value(params)?;
-            if let Some(d) = docs.buffer(p.text_document.uri.as_str())
-                && d.change(p.content_changes, p.text_document.version)
-                    .is_none()
+            let uri = p.text_document.uri.to_string();
+            let Some(d) = docs.buffer(&uri) else {
+                return Ok(None);
+            };
+            let old = d.globals();
+            if d.change(p.content_changes, p.text_document.version)
+                .is_none()
             {
-                eprintln!(
-                    "Ignored invalid or outdated changes for {}",
-                    p.text_document.uri.as_str()
-                );
+                eprintln!("Ignored invalid or outdated changes for {uri}");
+                return Ok(None);
             }
+            Ok(Some((uri, !std::sync::Arc::ptr_eq(&old, &d.globals()))))
         }
         "textDocument/didClose" => {
             let d = serde_json::from_value::<DidCloseTextDocumentParams>(params)?.text_document;
             docs.close(d.uri.as_str());
+            Ok(Some((d.uri.to_string(), true)))
         }
-        _ => {}
+        _ => Ok(None),
     }
-    Ok(())
 }
 
 fn hover_format(init: &Value) -> MarkupKind {
@@ -70,6 +80,7 @@ fn query(
         method,
         "textDocument/definition"
             | "textDocument/implementation"
+            | "textDocument/diagnostic"
             | "textDocument/completion"
             | "textDocument/hover"
             | "textDocument/references"
@@ -87,6 +98,9 @@ fn query(
     let Some(doc) = docs.prepare(uri) else {
         return Ok(Value::Null);
     };
+    if method == "textDocument/diagnostic" {
+        return Ok(json!({"kind":"full", "items":doc.diagnostics()}));
+    }
     if method == "textDocument/semanticTokens/full" {
         return Ok(json!({"data":doc.tokens()}));
     }
@@ -139,7 +153,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .pointer("/capabilities/textDocument/rename/prepareSupport")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let capabilities = json!({
+    let pull = init
+        .pointer("/capabilities/textDocument/diagnostic")
+        .is_some_and(Value::is_object);
+    let refresh = init.pointer("/capabilities/workspace/diagnostics/refreshSupport")
+        == Some(&Value::Bool(true));
+    let mut capabilities = json!({
         "positionEncoding": "utf-16",
         "textDocumentSync": { "openClose": true, "change": TextDocumentSyncKind::INCREMENTAL },
         "definitionProvider": true,
@@ -154,9 +173,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "full": true
         }
     });
+    if pull {
+        capabilities["diagnosticProvider"] = json!({
+            "interFileDependencies": true, "workspaceDiagnostics": false
+        });
+    }
     conn.initialize_finish(id, json!({ "capabilities": capabilities }))?;
     let format = hover_format(&init);
     let mut docs = Workspace::new(&init);
+    let mut refresh_id = 0;
     for msg in &conn.receiver {
         match msg {
             Message::Request(r) => {
@@ -173,8 +198,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if n.method == "exit" {
                     break;
                 }
-                if let Err(e) = notify(&mut docs, &n.method, n.params) {
-                    eprintln!("{}: {e}", n.method);
+                let (uri, exports_changed) = match notify(&mut docs, &n.method, n.params) {
+                    Ok(Some(update)) => update,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        eprintln!("{}: {e}", n.method);
+                        continue;
+                    }
+                };
+                let dependents = if exports_changed {
+                    docs.importers(&uri)
+                } else {
+                    Vec::new()
+                };
+                if pull {
+                    if refresh && !dependents.is_empty() {
+                        refresh_id += 1;
+                        conn.sender.send(Message::Request(Request::new(
+                            refresh_id.into(),
+                            "workspace/diagnostic/refresh".into(),
+                            Value::Null,
+                        )))?;
+                    }
+                    continue;
+                }
+                for file in std::iter::once(uri).chain(dependents) {
+                    let report = match docs.prepare(&file) {
+                        Some(doc) => {
+                            json!({"uri":file,"version":doc.version,"diagnostics":doc.diagnostics()})
+                        }
+                        None => json!({"uri":file,"diagnostics":[]}),
+                    };
+                    conn.sender.send(Message::Notification(Notification::new(
+                        "textDocument/publishDiagnostics".into(),
+                        report,
+                    )))?;
                 }
             }
             _ => {}

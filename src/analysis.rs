@@ -2,6 +2,7 @@
 //! Each item stores relative positions so it can move after edits.
 
 mod completion;
+mod diagnostics;
 
 use crate::builtins::{self, Builtin};
 use crate::syntax::{self, Kind, Line, Lines, Token};
