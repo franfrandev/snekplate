@@ -892,3 +892,300 @@ fn hover_prefers_plain_text_when_the_client_lists_it_first() {
     });
     assert_eq!(hover_format(&init), MarkupKind::PlainText);
 }
+
+// ---------------------------------------------------------------------------
+// Workspace navigation
+// ---------------------------------------------------------------------------
+
+fn request(ws: &mut Workspace, uri: &str, position: Position, method: &str) -> Value {
+    query(
+        ws,
+        &format!("textDocument/{method}"),
+        &json!({"textDocument":{"uri":uri}, "position":position, "context":{"includeDeclaration":true}}),
+        &MarkupKind::PlainText,
+    ).unwrap()
+}
+
+fn project_uri(file: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("snekplate buffers {}", std::process::id()));
+    url::Url::from_file_path(dir.join(file))
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn modules_link_types_directives_calls_and_events() {
+    let main = project_uri("contracts/main.vy");
+    let lib = project_uri("lib/ledger.vy");
+    let api = project_uri("lib/Token.vyi");
+    let module = r#"from ..contracts import main
+struct Entry:
+    amount: uint256
+event Paid:
+    value: uint256
+balance: public(uint256)
+LIMIT: constant(uint256) = 10
+@deploy
+def __init__():
+    pass
+@external
+def credit():
+    """@notice Adds funds."""
+    self.balance += 1
+"#;
+    let contract = r#"from ..lib import ledger as bank
+from ..lib import Token
+initializes: bank
+exports: (
+    bank.credit,
+    bank.__interface__,
+)
+@deploy
+def __init__():
+    bank.__init__()
+
+def run(e: bank.Entry, t: Token):
+    bank.balance += bank.LIMIT
+    log bank.Paid(value=e.amount)
+    x: bank.Entry = bank.Entry(amount=1)
+    staticcall t.supply()
+    staticcall Token(msg.sender).supply()
+    bank.credit()
+"#;
+    let mut ws = Workspace::default();
+    ws.open(main.clone(), Document::open(contract, 1));
+    ws.open(lib.clone(), Document::open(module, 1));
+    ws.open(
+        api.clone(),
+        Document::open("def supply() -> uint256: view", 1),
+    );
+    for (usage, decl) in [
+        ("bank.$__init__", "def $__init__"),
+        ("bank.$credit,", "def $credit"),
+        ("bank.$balance", "$balance:"),
+        ("bank.$LIMIT", "$LIMIT:"),
+        ("bank.$Paid", "event $Paid"),
+        ("Paid($value", "$value:"),
+        ("e: bank.$Entry", "struct $Entry"),
+        ("Entry($amount", "$amount:"),
+        ("e.$amount", "$amount:"),
+    ] {
+        let d = request(&mut ws, &main, at(contract, usage), "definition");
+        assert_eq!(d["uri"], lib, "{usage}");
+        assert_eq!(d["range"]["start"], json!(at(module, decl)), "{usage}");
+    }
+    for usage in [
+        "import $ledger",
+        "as $bank",
+        "initializes: $bank",
+        "bank.$__interface__",
+    ] {
+        let d = request(&mut ws, &main, at(contract, usage), "definition");
+        assert_eq!(d, json!({"uri":lib,"range":Range::default()}), "{usage}");
+    }
+    for usage in ["t.$supply", ").$supply"] {
+        let d = request(&mut ws, &main, at(contract, usage), "definition");
+        assert_eq!(d["uri"], api);
+        assert_eq!(d["range"]["start"], json!(pos(0, 4)));
+    }
+    let p = at(contract, "bank.$credit()");
+    let hover = request(&mut ws, &main, p, "hover");
+    assert_eq!(hover["range"]["start"], json!(p));
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Adds funds.")
+    );
+    let highlights = request(&mut ws, &main, p, "documentHighlight");
+    assert_eq!(highlights.as_array().unwrap().len(), 2);
+    let refs = request(&mut ws, &lib, at(module, "def $credit"), "references");
+    assert_eq!(refs.as_array().unwrap().len(), 2);
+    assert!(refs.as_array().unwrap().iter().all(|r| r["uri"] == main));
+    let tokens = semantic_tokens(ws.prepare(&main).unwrap(), contract);
+    assert!(tokens.contains(&(p.line as usize, "credit", "function", String::new())));
+    assert!(tokens.contains(&(p.line as usize, "bank", "namespace", String::new())));
+}
+
+#[test]
+fn module_names_do_not_leak_between_files_or_shadow_locals() {
+    let main = project_uri("main.vy");
+    let lib = project_uri("one.vy");
+    let other = project_uri("two.vy");
+    let mut ws = Workspace::default();
+    for file in [&lib, &other] {
+        ws.open(file.clone(), Document::open("def work():\n    pass", 1));
+    }
+    let source = "import one as m\nimport two\nuses: m\ndef f(m: address):\n    m.work()\n    two.work()\n    work()";
+    ws.open(main.clone(), Document::open(source, 1));
+    for usage in ["m.$work", "    $work"] {
+        assert!(request(&mut ws, &main, at(source, usage), "definition").is_null());
+    }
+    assert_eq!(
+        request(&mut ws, &main, at(source, "uses: $m"), "definition")["uri"],
+        lib
+    );
+    assert_eq!(
+        request(&mut ws, &main, at(source, "two.$work"), "definition")["uri"],
+        other
+    );
+    assert_eq!(request(&mut ws, &lib, pos(0, 4), "references"), json!([]));
+    let broken = "import one as m\nimport two as m\nexports: m.work";
+    ws.open(main.clone(), Document::open(broken, 2));
+    assert!(request(&mut ws, &main, at(broken, "m.$work"), "definition").is_null());
+}
+
+#[test]
+fn workspace_search_and_open_buffer_precedence() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!(
+        "snekplate #{} {}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("modules")).unwrap();
+    let uri = |name: &str| {
+        url::Url::from_file_path(root.join(name))
+            .unwrap()
+            .to_string()
+    };
+    let main = uri("src/main.vy");
+    let lib = uri("modules/math.vy");
+    let caller = uri("caller.vy");
+    let file = root.join("modules/math.vy");
+    fs::write(&file, "def add():\n    pass").unwrap();
+    fs::write(root.join("modules/math.vyi"), "def add(): view").unwrap();
+    fs::write(
+        root.join("caller.vy"),
+        "from modules import math\nexports: math.add",
+    )
+    .unwrap();
+    let mut ws = Workspace::new(&json!({"workspaceFolders":[{"uri":uri("")}]}));
+    let source = "import modules.math as m\ndef f():\n    m.add()";
+    let p = at(source, "m.$add");
+    ws.open(main.clone(), Document::open(source, 1));
+    let refs = request(&mut ws, &main, p, "references");
+    assert_eq!(refs.as_array().unwrap().len(), 2);
+    assert_eq!(refs[0]["uri"], caller);
+    assert_eq!(refs[1]["uri"], lib);
+    ws.open(lib.clone(), Document::open("\n\ndef add():\n    pass", 1));
+    assert_eq!(
+        request(&mut ws, &main, p, "definition")["range"]["start"],
+        json!(pos(2, 4))
+    );
+    ws.buffer(&lib)
+        .unwrap()
+        .change(vec![change(pos(2, 4), pos(2, 7), "sub")], 2)
+        .unwrap();
+    assert!(request(&mut ws, &main, p, "definition").is_null());
+    ws.close(&lib);
+    assert_eq!(
+        request(&mut ws, &main, p, "definition")["range"]["start"],
+        json!(pos(0, 4))
+    );
+    fs::write(&file, "\ndef add():\n    pass").unwrap();
+    assert_eq!(
+        request(&mut ws, &main, p, "definition")["range"]["start"],
+        json!(pos(1, 4))
+    );
+    fs::remove_file(file).unwrap();
+    assert_eq!(
+        request(&mut ws, &main, p, "definition")["uri"],
+        uri("modules/math.vyi")
+    );
+    fs::remove_dir_all(root).unwrap();
+    assert!(request(&mut ws, &main, p, "definition").is_null());
+}
+
+#[test]
+fn module_interface_and_dependency_aliases() {
+    let main = project_uri("main.vy");
+    let lib = project_uri("lib.vy");
+    let mut ws = Workspace::default();
+    ws.open(
+        lib.clone(),
+        Document::open("@external\ndef ping():\n    pass", 1),
+    );
+    ws.open(
+        project_uri("child.vy"),
+        Document::open("import lib as dep\nuses: dep", 1),
+    );
+    let source = r#"import lib as api
+import child
+initializes: child[dep := api]
+remote: api.__interface__
+def run(addr: address):
+    self.remote = api.__at__(addr)
+    extcall self.remote.ping()
+    extcall api.__at__(addr).ping()
+"#;
+    ws.open(main.clone(), Document::open(source, 1));
+    for usage in ["child[$dep", ":= $api", "remote: api.$__interface__"] {
+        let d = request(&mut ws, &main, at(source, usage), "definition");
+        assert_eq!(d["uri"], lib, "{usage}");
+    }
+    for usage in ["remote.$ping", "(addr).$ping"] {
+        let d = request(&mut ws, &main, at(source, usage), "definition");
+        assert_eq!(d["uri"], lib, "{usage}");
+        assert_eq!(d["range"]["start"], json!(pos(1, 4)));
+    }
+    let h = request(&mut ws, &main, at(source, ":= $api"), "hover");
+    assert_eq!(h["contents"]["value"], "import lib as api");
+}
+
+#[test]
+fn non_file_uris_keep_local_navigation_without_mapping_to_disk() {
+    let mut ws = Workspace::default();
+    let virtual_uri = project_uri("scratch.vy").replacen("file:", "untitled:", 1);
+    let source = "import lib\nX: constant(uint256) = 1\ndef f():\n    lib.work(X)";
+    ws.open(
+        project_uri("lib.vy"),
+        Document::open("def work():\n    pass", 1),
+    );
+    ws.open(virtual_uri.clone(), Document::open(source, 1));
+    assert!(request(&mut ws, &virtual_uri, at(source, "lib.$work"), "definition").is_null());
+    let d = request(&mut ws, &virtual_uri, at(source, "work($X"), "definition");
+    assert_eq!(d["uri"], virtual_uri);
+    assert_eq!(d["range"]["start"], json!(pos(1, 0)));
+}
+
+#[test]
+fn scoreboard_example_navigates_unopened_modules_and_interface() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/multi_file");
+    let uri = |file: &str| {
+        url::Url::from_file_path(root.join(file))
+            .unwrap()
+            .to_string()
+    };
+    let mut ws = Workspace::new(&json!({"rootUri":uri("")}));
+    let main = uri("scoreboard.vy");
+    let ledger = uri("lib/ledger.vy");
+    let source = include_str!("../examples/multi_file/scoreboard.vy");
+    ws.open(main.clone(), Document::open(source, 1));
+
+    for (usage, target, declaration) in [
+        ("bank.$credit", "lib/ledger.vy", "def $credit"),
+        ("bonus.$claim", "lib/bonus.vy", "def $claim"),
+        ("other.$score", "interfaces/IScoreboard.vyi", "def $score"),
+    ] {
+        let d = request(&mut ws, &main, at(source, usage), "definition");
+        let text = std::fs::read_to_string(root.join(target)).unwrap();
+        assert_eq!(d["uri"], uri(target));
+        assert_eq!(d["range"]["start"], json!(at(&text, declaration)));
+    }
+
+    let text = include_str!("../examples/multi_file/lib/ledger.vy");
+    ws.open(ledger.clone(), Document::open(text, 1));
+    let refs = request(&mut ws, &ledger, at(text, "$points: HashMap"), "references");
+    let files: Vec<_> = refs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, [uri("lib/bonus.vy"), ledger, main.clone(), main]);
+}
