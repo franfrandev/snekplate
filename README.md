@@ -15,18 +15,21 @@ It's alpha software: expect missing features and the occasional wrong result.
 | Find references | ✅ Supported |
 | Read/write highlighting | ✅ Supported |
 | Hover with NatSpec and builtin docs | ✅ Supported |
+| Formatting | ✅ Supported |
 | Semantic highlighting | ✅ Supported |
 | Navigation across Vyper modules and interfaces | ✅ Supported |
 | Completion | ✅ Supported |
 | Rename across files | ✅ Supported |
-| Diagnostics | ❌ Not supported |
-| Formatting | ❌ Not supported |
 
 ## Completion
 
 Type `.` after a receiver such as `self`, `msg`, a struct variable, or an imported module to see its members. Type `@` to complete a decorator. You can also invoke your editor’s completion command while typing a name, type, keyword, or import path.
 
 For example, in [scoreboard.vy](examples/multi_file/scoreboard.vy), try `bank.cr` to complete `bank.credit` or `other.sc` to complete the interface call. Suggestions use declared types and visible names, including unsaved edits. Snekplate doesn't infer arbitrary expression types or automatically add imports.
+
+## Formatting
+
+Use **Format Document** to normalize indentation and spacing in `.vy` and `.vyi` files. Snekplate follows your editor’s indentation and newline options, preserves string contents and comments, and leaves line wrapping and blank lines in your control. It skips installed libraries and returns no edits for unfinished strings, unmatched brackets, or inconsistent dedents.
 
 ## Navigating modules
 
@@ -87,4 +90,4 @@ If the problem persists, check the LSP4IJ trace. The initialization response sho
 
 ## Where it's going
 
-The goal is IDE support for Vyper comparable to more established languages, with diagnostics, formatting, and enough error tolerance to explore old contracts without rebuilding their environment.
+The goal is IDE support for Vyper comparable to more established languages, with enough error tolerance to explore old contracts without rebuilding their environment.

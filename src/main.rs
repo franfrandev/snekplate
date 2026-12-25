@@ -1,5 +1,6 @@
 mod analysis;
 mod builtins;
+mod formatting;
 mod hover;
 mod libraries;
 mod syntax;
@@ -76,6 +77,7 @@ fn query(
             | "textDocument/documentHighlight"
             | "textDocument/prepareRename"
             | "textDocument/rename"
+            | "textDocument/formatting"
             | "textDocument/semanticTokens/full"
     ) {
         return Err((
@@ -84,6 +86,10 @@ fn query(
         ));
     }
     let uri = p["textDocument"]["uri"].as_str().ok_or_else(invalid)?;
+    if method == "textDocument/formatting" {
+        let options = serde_json::from_value(p["options"].clone()).map_err(|_| invalid())?;
+        return Ok(json!(docs.format(uri, &options)));
+    }
     let Some(doc) = docs.prepare(uri) else {
         return Ok(Value::Null);
     };
@@ -148,6 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "hoverProvider": true,
         "referencesProvider": true,
         "documentHighlightProvider": true,
+        "documentFormattingProvider": true,
         "renameProvider": if prepare { json!({"prepareProvider": true}) } else { json!(true) },
         "semanticTokensProvider": {
             "legend": { "tokenTypes": LEGEND, "tokenModifiers": analysis::MODIFIERS },

@@ -322,6 +322,41 @@ fn check_navigation(capabilities: Value, format: &str) {
             "start":{"line":6,"character":14},"end":{"line":6,"character":18}
         }}])
     );
+    assert_eq!(init["capabilities"]["documentFormattingProvider"], true);
+    let params = json!({
+        "textDocument":{"uri":uri},
+        "options":{"tabSize":2,"insertSpaces":true}
+    });
+    let text = "def f():\n    s:String[4]=\"🐍\"";
+    send(
+        0,
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri,"version":3},
+            "contentChanges":[{"text": text}]
+        }),
+    );
+    let edits = send(26, "textDocument/formatting", params.clone());
+    let formatted = "  s: String[4] = \"🐍\"";
+    assert_eq!(
+        edits,
+        json!([{
+            "range":{"start":{"line":1,"character":0},
+                     "end":{"line":1,"character":text.lines().last().unwrap().encode_utf16().count()}},
+            "newText":formatted
+        }])
+    );
+    // Requests do not change the document until the editor applies the edits.
+    assert_eq!(send(27, "textDocument/formatting", params.clone()), edits);
+    send(
+        0,
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri,"version":4},
+            "contentChanges":[{"range":edits[0]["range"],"text":formatted}]
+        }),
+    );
+    assert_eq!(send(28, "textDocument/formatting", params), json!([]));
     send(9, "shutdown", Value::Null);
     send(0, "exit", Value::Null);
     assert!(child.wait().unwrap().success());

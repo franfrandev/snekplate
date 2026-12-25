@@ -600,6 +600,10 @@ pub struct Document {
 }
 
 impl Document {
+    pub fn lines(&self) -> &Lines {
+        &self.lines
+    }
+
     pub fn open(text: &str, version: i32) -> Self {
         let mut d = Self {
             lines: syntax::parse(text),

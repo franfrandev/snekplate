@@ -3,7 +3,7 @@ use crate::analysis::{Access, Document, Import, Modules, Role, Site};
 use crate::builtins;
 use crate::libraries::{Environment, Libraries};
 use crate::syntax::{self, Kind};
-use lsp_types::{CompletionItem, Hover, MarkupKind, Position, Range};
+use lsp_types::{CompletionItem, FormattingOptions, Hover, MarkupKind, Position, Range, TextEdit};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -127,6 +127,14 @@ impl Workspace {
 
     pub fn buffer(&mut self, uri: &str) -> Option<&mut Document> {
         self.open.get_mut(uri)
+    }
+
+    pub fn format(&self, uri: &str, options: &FormattingOptions) -> Option<Vec<TextEdit>> {
+        let doc = self.open.get(uri)?;
+        if path(uri).is_some_and(|p| self.external(&p)) {
+            return Some(vec![]);
+        }
+        Some(crate::formatting::format(doc.lines(), options))
     }
 
     pub fn close(&mut self, uri: &str) {
