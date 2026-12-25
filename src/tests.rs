@@ -1710,6 +1710,157 @@ fn module_interface_usages_are_deduplicated_and_skip_private_members() {
 }
 
 // ---------------------------------------------------------------------------
+// Formatting
+// ---------------------------------------------------------------------------
+
+fn check_format(source: &str, expected: &str, options: Value) {
+    let opts = serde_json::from_value(options).unwrap();
+    let mut lines = syntax::parse(source);
+    let edits = formatting::format(&lines, &opts);
+    for edit in edits.iter().rev() {
+        syntax::edit(&mut lines, edit.range, &edit.new_text).unwrap();
+    }
+    let text = lines
+        .iter()
+        .map(|l| l.raw.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(text, expected);
+    assert!(
+        formatting::format(&syntax::parse(&text), &opts).is_empty(),
+        "formatting twice should be a no-op"
+    );
+}
+
+#[test]
+fn formatting_follows_blocks_and_continuations() {
+    check_format(
+        r#"#pragma version ^0.4.1
+from  ..lib  import   ledger as bank
+from . import bonus
+initializes:bonus[ledger:=bank]
+points :public( HashMap [address,uint256] )
+@ external
+def f( x:uint256=1,y : uint256=2 )->uint256:
+  if(x>0 and y!= 0):
+     self . points [ msg.sender ]+=x
+     log Credited( player =msg.sender,amount =x )
+  else:
+    # reset
+    self.points[msg.sender]=0
+  return max(
+   x,y,
+   )"#,
+        r#"#pragma version ^0.4.1
+from ..lib import ledger as bank
+from . import bonus
+initializes: bonus[ledger := bank]
+points: public(HashMap[address, uint256])
+@external
+def f(x: uint256 = 1, y: uint256 = 2) -> uint256:
+    if (x > 0 and y != 0):
+        self.points[msg.sender] += x
+        log Credited(player=msg.sender, amount=x)
+    else:
+        # reset
+        self.points[msg.sender] = 0
+    return max(
+        x, y,
+    )"#,
+        json!({"tabSize":4, "insertSpaces":true}),
+    );
+}
+
+#[test]
+fn formatting_preserves_literals_operators_and_docstrings() {
+    check_format(
+        r##"def f():
+    """  Keep   spaces
+(
+    )   #  literal
+    """
+    s:String [ 32 ]="🐍 a  # b + c"#hello
+    b1:Bytes[2]=b"# "
+    b2:Bytes[2]=x"0f01"
+    n:decimal=-1.25e-8+2E+3
+    d:decimal=-.5+1.e-5
+    x:uint256=0xDE+1_000
+    x=(x<<3)>>1
+    x<<=y//2
+    x**=2
+    return -x*~y"##,
+        r##"def f():
+  """  Keep   spaces
+(
+    )   #  literal
+    """
+  s: String[32] = "🐍 a  # b + c"  #hello
+  b1: Bytes[2] = b"# "
+  b2: Bytes[2] = x"0f01"
+  n: decimal = -1.25e-8 + 2E+3
+  d: decimal = -.5 + 1.e-5
+  x: uint256 = 0xDE + 1_000
+  x = (x << 3) >> 1
+  x <<= y // 2
+  x **= 2
+  return -x * ~y"##,
+        json!({"tabSize":2,"insertSpaces":true}),
+    );
+}
+
+#[test]
+fn formatting_obeys_newline_and_whitespace_preferences() {
+    check_format(
+        "def f( ):\r\n  pass   \r\n \r\n",
+        "def f():\r\n\tpass\r\n",
+        json!({"tabSize":4,"insertSpaces":false,"trimFinalNewlines":true}),
+    );
+    check_format(
+        "def f( ):\r\n\tpass   ",
+        "def f():\r\n  pass   \r\n",
+        json!({"tabSize":2,"insertSpaces":true,"trimTrailingWhitespace":false,"insertFinalNewline":true}),
+    );
+}
+
+#[test]
+fn formatting_does_not_guess_at_incomplete_or_ambiguous_code() {
+    for source in [
+        "def f(\n",
+        "x=(1]",
+        "x=\"unfinished  ",
+        "x=\"\"\"unfinished\n  \n",
+        "def f():\n    a=1\n  b=2",
+        "x=1 + \\",
+    ] {
+        check_format(
+            source,
+            source,
+            json!({"tabSize":4,"insertSpaces":true,"insertFinalNewline":true,"trimFinalNewlines":true}),
+        );
+    }
+}
+
+#[test]
+fn formatting_leaves_installed_files_untouched() {
+    let dir = Scratch::new("formatting");
+    let source = "val:uint256=1";
+    let lib = dir.write(&format!("{SITE}/lib.vy"), source);
+    let mut ws = workspace(&json!({"rootUri":dir.uri("")}));
+    ws.open(lib.clone(), Document::open(source, 1));
+    let p = json!({"textDocument":{"uri":lib},"options":{"tabSize":4,"insertSpaces":true}});
+    assert_eq!(
+        query(
+            &mut ws,
+            "textDocument/formatting",
+            &p,
+            &MarkupKind::PlainText
+        )
+        .unwrap(),
+        json!([])
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Libraries
 // ---------------------------------------------------------------------------
 
