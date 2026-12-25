@@ -64,7 +64,7 @@ fn check_navigation(capabilities: Value, format: &str) {
     assert_eq!(init["capabilities"]["implementationProvider"], true);
     assert_eq!(
         init["capabilities"]["completionProvider"]["triggerCharacters"],
-        json!([".", "@"])
+        json!([".", "@", "(", ","])
     );
     assert_eq!(init["capabilities"]["textDocumentSync"]["change"], 2);
     let prepare = capabilities.pointer("/textDocument/rename/prepareSupport") == Some(&json!(true));
@@ -405,6 +405,72 @@ fn run_session(
     }
     assert!(child.wait().unwrap().success());
     messages
+}
+
+#[test]
+fn keyword_completion_triggers_during_incremental_typing() {
+    let messages = run_session(true, |send| {
+        let uri = "untitled:log";
+        let line = "    log Transfer(";
+        let text = format!(
+            "event Transfer:\n    sender: indexed(address)\n    value: uint256\ndef f():\n{line}"
+        );
+        send(
+            0,
+            "textDocument/didOpen",
+            json!({"textDocument":{
+                "uri":uri,"languageId":"vyper","version":1,"text":text
+            }}),
+        );
+        let position = json!({"line":4,"character":line.len()});
+        let complete = |p: Value, trigger: &str| {
+            json!({
+                "textDocument":{"uri":uri}, "position":p,
+                "context":{"triggerKind":2,"triggerCharacter":trigger}
+            })
+        };
+        send(
+            2,
+            "textDocument/completion",
+            complete(position.clone(), "("),
+        );
+        let added = "sender=msg.sender,";
+        send(
+            0,
+            "textDocument/didChange",
+            json!({
+                "textDocument":{"uri":uri,"version":2},
+                "contentChanges":[{"range":{"start":position,"end":position},"text":added}]
+            }),
+        );
+        send(
+            3,
+            "textDocument/completion",
+            complete(json!({"line":4,"character":line.len()+added.len()}), ","),
+        );
+        send(
+            5,
+            "textDocument/completion",
+            complete(json!({"line":3,"character":6}), "("),
+        );
+    });
+    let results: Vec<_> = messages
+        .iter()
+        .map(|message| {
+            let Message::Response(r) = message else {
+                panic!("unexpected {message:?}")
+            };
+            assert!(r.error.is_none());
+            r.result.as_ref()
+        })
+        .collect();
+    let first = results[1].unwrap().as_array().unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0]["textEdit"]["newText"], "sender=");
+    let remaining = results[2].unwrap().as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["textEdit"]["newText"], "value=");
+    assert_eq!(results[3].unwrap(), &json!([]));
 }
 
 // Send the same sequence to clients with and without pull diagnostics. No

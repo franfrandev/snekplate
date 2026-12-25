@@ -26,6 +26,8 @@ It's alpha software: expect missing features and the occasional wrong result.
 
 Type `.` after a receiver such as `self`, `msg`, a struct variable, or an imported module to see its members. Type `@` to complete a decorator. You can also invoke your editor’s completion command while typing a name, type, keyword, or import path.
 
+Type `(` or `,` in an event or struct constructor to see unused keyword arguments in declaration order. For example, after `log IERC20.Transfer(sender=msg.sender, `, choose `receiver` to insert `receiver=`. Completion also offers named options for builtins such as `raw_call` and for external calls.
+
 For example, in [scoreboard.vy](examples/multi_file/scoreboard.vy), try `bank.cr` to complete `bank.credit` or `other.sc` to complete the interface call. Suggestions use declared types and visible names, including unsaved edits. Snekplate doesn't infer arbitrary expression types or automatically add imports.
 
 ## Formatting

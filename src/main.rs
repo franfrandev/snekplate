@@ -113,7 +113,11 @@ fn query(
     let pos: Position = serde_json::from_value(p["position"].clone()).map_err(|_| invalid())?;
     let failed = |message| (ErrorCode::RequestFailed, message);
     Ok(match method {
-        "textDocument/completion" => json!(docs.complete(uri, pos)),
+        "textDocument/completion" => {
+            let arguments_only =
+                matches!(p["context"]["triggerCharacter"].as_str(), Some("(" | ","));
+            json!(docs.complete(uri, pos, arguments_only))
+        }
         "textDocument/prepareRename" => match docs.prepare_rename(uri, pos).map_err(failed)? {
             Some((range, name)) => json!({"range":range, "placeholder":name}),
             None => Value::Null,
@@ -169,7 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "textDocumentSync": { "openClose": true, "change": TextDocumentSyncKind::INCREMENTAL },
         "definitionProvider": true,
         "implementationProvider": true,
-        "completionProvider": { "triggerCharacters": [".", "@"] },
+        "completionProvider": { "triggerCharacters": [".", "@", "(", ","] },
         "hoverProvider": true,
         "referencesProvider": true,
         "documentHighlightProvider": true,
