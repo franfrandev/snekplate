@@ -2,222 +2,546 @@ use super::*;
 use analysis::Access::*;
 use lsp_types::{Range, TextDocumentContentChangeEvent as Change};
 
-fn pos(l: u32, c: u32) -> Position {
-    Position::new(l, c)
+// ---------------------------------------------------------------------------
+// Positions
+// ---------------------------------------------------------------------------
+
+/// The LSP position (UTF-16 column) of a byte offset in `text`.
+fn position(text: &str, offset: usize) -> Position {
+    let before = &text[..offset];
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    Position::new(
+        before.matches('\n').count() as u32,
+        before[line_start..].encode_utf16().count() as u32,
+    )
 }
 
-fn edit(l: u32, start: u32, end: u32, new: &str) -> Change {
+/// The position marked by `$` in `pattern`, which must occur exactly once in `text`.
+///
+/// `at(src, "self.$fee")` is the position of `fee` in the only `self.fee` of `src`.
+fn at(text: &str, pattern: &str) -> Position {
+    let (before, after) = pattern
+        .split_once('$')
+        .expect("the pattern marks the cursor with $");
+    let needle = format!("{before}{after}");
+    let mut found = text.match_indices(&needle).map(|(i, _)| i);
+    let offset = found
+        .next()
+        .unwrap_or_else(|| panic!("{needle:?} is not in the text"));
+    assert!(found.next().is_none(), "{needle:?} occurs more than once");
+    position(text, offset + before.len())
+}
+
+/// Where the symbol at `p` occurs, as (start, access) pairs in document order.
+fn occurrences(doc: &Document, p: Position) -> Vec<(Position, Access)> {
+    doc.occurrences(p)
+        .iter()
+        .map(|s| (s.range.start, s.access))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Annotated sources
+// ---------------------------------------------------------------------------
+
+/// Source text with marks taken from annotation lines.
+///
+/// An annotation line starts with `^` (after any indentation). The caret points at a name on
+/// the closest code line above it, followed by a group label and an access:
+///
+/// ```text
+/// balance: public(uint256)
+/// ^ balance decl
+///     self.balance = 1
+///          ^ balance write
+/// ```
+///
+/// `^ none` marks a position that must resolve to nothing.
+struct Annotated {
+    text: String,
+    marks: Vec<Mark>,
+}
+
+struct Mark {
+    at: Position,
+    label: String,
+    access: Option<Access>,
+}
+
+fn annotated(source: &str) -> Annotated {
+    let mut code: Vec<&str> = vec![];
+    let mut marks = vec![];
+    for line in source.strip_prefix('\n').unwrap_or(source).lines() {
+        let Some(column) = line
+            .trim_start()
+            .starts_with('^')
+            .then(|| line.find('^').unwrap())
+        else {
+            code.push(line);
+            continue;
+        };
+        let target = code.last().expect("an annotation follows a code line");
+        let utf16 = target[..target
+            .char_indices()
+            .nth(line[..column].chars().count())
+            .unwrap()
+            .0]
+            .encode_utf16()
+            .count();
+        let mut words = line[column + 1..].split_whitespace();
+        let label = words
+            .next()
+            .expect("the caret is followed by a label")
+            .to_owned();
+        let access = match words.next() {
+            Some("decl") => Some(Declare),
+            Some("read") => Some(Read),
+            Some("write") => Some(Write),
+            None if label == "none" => None,
+            other => panic!("unknown access {other:?} in {line:?}"),
+        };
+        marks.push(Mark {
+            at: Position::new(code.len() as u32 - 1, utf16 as u32),
+            label,
+            access,
+        });
+    }
+    Annotated {
+        text: code.join("\n"),
+        marks,
+    }
+}
+
+impl Annotated {
+    fn open(&self) -> Document {
+        Document::open(&self.text, 1)
+    }
+
+    /// From every mark, the occurrences are exactly the marks with the same label.
+    fn check(&self, doc: &Document) {
+        for mark in &self.marks {
+            let mut expected: Vec<_> = self
+                .marks
+                .iter()
+                .filter(|m| m.label == mark.label)
+                .filter_map(|m| Some((m.at, m.access?)))
+                .collect();
+            expected.sort_by_key(|(p, _)| (p.line, p.character));
+            assert_eq!(
+                occurrences(doc, mark.at),
+                expected,
+                "occurrences of `{}` from line {}, column {}",
+                mark.label,
+                mark.at.line + 1,
+                mark.at.character + 1,
+            );
+        }
+    }
+}
+
+fn check(source: &str) {
+    let source = annotated(source);
+    source.check(&source.open());
+}
+
+// ---------------------------------------------------------------------------
+// Editing
+// ---------------------------------------------------------------------------
+
+fn change(start: Position, end: Position, text: &str) -> Change {
     Change {
-        range: Some(Range::new(pos(l, start), pos(l, end))),
-        text: new.into(),
+        range: Some(Range::new(start, end)),
+        text: text.into(),
         range_length: None,
     }
 }
 
-fn group(d: &Document, sites: &[(u32, u32, Access)]) {
-    for &(l, c, _) in sites {
-        let actual: Vec<_> = d
-            .occurrences(pos(l, c))
-            .iter()
-            .map(|s| (s.range.start.line, s.range.start.character, s.access))
-            .collect();
-        assert_eq!(actual, sites, "at {l}:{c}");
+/// A document edited through `textDocument/didChange`, with a copy of its expected text.
+struct Buffer {
+    doc: Document,
+    text: String,
+    version: i32,
+}
+
+impl Buffer {
+    fn open(text: &str) -> Self {
+        Self {
+            doc: Document::open(text, 0),
+            text: text.into(),
+            version: 0,
+        }
+    }
+
+    fn splice(&mut self, start: usize, end: usize, with: &str) {
+        let edit = change(position(&self.text, start), position(&self.text, end), with);
+        self.version += 1;
+        self.doc.change(vec![edit], self.version).unwrap();
+        self.text.replace_range(start..end, with);
+    }
+
+    /// Replaces the only occurrence of `find`.
+    fn replace(&mut self, find: &str, with: &str) {
+        let mut found = self.text.match_indices(find).map(|(i, _)| i);
+        let start = found
+            .next()
+            .unwrap_or_else(|| panic!("{find:?} is not in the text"));
+        assert!(found.next().is_none(), "{find:?} occurs more than once");
+        self.splice(start, start + find.len(), with);
+    }
+
+    fn append(&mut self, text: &str) {
+        let end = self.text.len();
+        self.splice(end, end, text);
+    }
+
+    /// The text must match `expected` once annotations are removed, then the marks are checked.
+    fn check(&self, expected: &str) {
+        let expected = annotated(expected);
+        assert_eq!(self.text, expected.text);
+        assert_eq!(self.doc.tokens(), expected.open().tokens());
+        expected.check(&self.doc);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Binding
+// ---------------------------------------------------------------------------
 
 #[test]
 fn same_symbol_from_any_occurrence() {
-    let d = Document::open(include_str!("../examples/counter.vy"), 1);
-    group(
-        &d,
-        &[
-            (2, 0, Declare),
-            (6, 29, Read),
-            (7, 9, Write),
-            (11, 16, Read),
-            (12, 9, Write),
-        ],
+    check(
+        r#"
+#pragma version ^0.4.1
+
+balance: public(uint256)
+^ balance decl
+
+@external
+def deposit(amount: uint256):
+            ^ deposit.amount decl
+    previous: uint256 = self.balance
+    ^ previous decl
+                             ^ balance read
+    self.balance = previous + amount
+         ^ balance write
+                   ^ previous read
+                              ^ deposit.amount read
+
+@external
+def withdraw(amount: uint256):
+             ^ withdraw.amount decl
+    assert self.balance >= amount
+                ^ balance read
+                           ^ withdraw.amount read
+    self.balance -= amount
+         ^ balance write
+                    ^ withdraw.amount read
+"#,
     );
-    group(&d, &[(5, 12, Declare), (7, 30, Read)]);
-    group(&d, &[(10, 13, Declare), (11, 27, Read), (12, 20, Read)]);
-    group(&d, &[(6, 4, Declare), (7, 19, Read)]);
 }
 
 #[test]
-fn unrelated_fields_and_kwargs() {
-    let d = Document::open(
-        "struct A:\n    x: uint256\nstruct B:\n    x: uint256\ndef f(b: B):\n    a: A = A(x=1)\n    a.x = b.x",
-        1,
+fn fields_with_the_same_name_stay_apart() {
+    check(
+        r#"
+struct A:
+    x: uint256
+    ^ A.x decl
+struct B:
+    x: uint256
+    ^ B.x decl
+def f(b: B):
+    a: A = A(x=1)
+             ^ A.x write
+    a.x = b.x
+      ^ A.x write
+            ^ B.x read
+"#,
     );
-    group(&d, &[(1, 4, Declare), (5, 13, Write), (6, 6, Write)]);
-    group(&d, &[(3, 4, Declare), (6, 12, Read)]);
 }
 
 #[test]
-fn lexical_lifetime() {
-    let d = Document::open(
-        "def f():\n    for i: uint256 in range(4):\n        y: uint256 = i\n        z: uint256 = y\n    i\n    y",
-        1,
+fn locals_live_until_their_block_ends() {
+    check(
+        r#"
+def f():
+    for i: uint256 in range(4):
+        ^ i decl
+        y: uint256 = i
+        ^ y decl
+                     ^ i read
+        z: uint256 = y
+                     ^ y read
+    i
+    ^ none
+    y
+    ^ none
+"#,
     );
-    group(&d, &[(1, 8, Declare), (2, 21, Read)]);
-    group(&d, &[(2, 8, Declare), (3, 21, Read)]);
-    assert!(d.occurrences(pos(4, 4)).is_empty());
-    assert!(d.occurrences(pos(5, 4)).is_empty());
 }
 
 #[test]
-fn multiline_params_strings_and_comments() {
-    let d = Document::open(
-        "def f(\n    a: uint256,\n):\n    \"\"\"\na\n    \"\"\"\n    log Something(a) # a\n    self.f(a)",
-        1,
+fn strings_and_comments_are_not_references() {
+    check(
+        r#"
+def f(
+    ^ f decl
+    a: uint256,
+    ^ a decl
+):
+    """
+a
+^ none
+    """
+    log Something(a) # a
+                  ^ a read
+                       ^ none
+    self.f(a)
+         ^ f read
+           ^ a read
+"#,
     );
-    group(&d, &[(1, 4, Declare), (6, 18, Read), (7, 11, Read)]);
-    group(&d, &[(0, 4, Declare), (7, 9, Read)]);
 }
 
 #[test]
-fn incremental_rebind_and_shift() {
-    let mut d = Document::open(
-        "X: constant(uint256) = 1\ndef a():\n    return X\ndef b():\n    return X",
-        1,
+fn an_unclosed_call_does_not_swallow_the_next_function() {
+    check(
+        r#"
+def broken():
+    self.f(
+         ^ f read
+def f(y: uint256):
+    ^ f decl
+      ^ y decl
+    return y
+           ^ y read
+"#,
     );
-    d.change(vec![edit(2, 4, 4, "# hello\n    ")], 2).unwrap();
-    assert_eq!(d.rebound, 1);
-    group(&d, &[(0, 0, Declare), (3, 11, Read), (5, 11, Read)]);
-    d.change(vec![edit(0, 0, 1, "Y")], 3).unwrap();
-    assert_eq!(d.rebound, 3);
-    assert!(d.occurrences(pos(3, 11)).is_empty());
 }
 
 #[test]
-fn utf16_batch_is_atomic() {
-    let mut d = Document::open("def f(x: uint256):\r\n    foo(\"🦀\", x)\r\n", 1);
-    group(&d, &[(0, 6, Declare), (1, 14, Read)]);
+fn duplicate_declarations_resolve_to_nothing() {
+    check(
+        r#"
+x: uint256
+^ none
+x: uint256
+^ none
+def f():
+    self.x = 2
+         ^ none
+"#,
+    );
+}
+
+#[test]
+fn writing_through_a_mapping_writes_the_mapping() {
+    check(
+        r#"
+balances: HashMap[address, uint256]
+^ balances decl
+def f(who: address):
+      ^ who decl
+    self.balances[who] += 1
+         ^ balances write
+                  ^ who read
+"#,
+    );
+}
+
+#[test]
+fn event_flag_and_interface_members() {
+    check(
+        r#"
+event Sent:
+    amt: uint256
+    ^ Sent.amt decl
+flag State:
+    OK
+    ^ State.OK decl
+interface Coin:
+    def symbol() -> String[20]: view
+        ^ Coin.symbol decl
+def f(c: Coin):
+    log Sent(amt=1)
+             ^ Sent.amt write
+    s: State = State.OK
+                     ^ State.OK read
+    staticcall c.symbol()
+                 ^ Coin.symbol read
+"#,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Incremental edits
+// ---------------------------------------------------------------------------
+
+#[test]
+fn edits_rebind_only_what_they_affect() {
+    let mut buffer =
+        Buffer::open("X: constant(uint256) = 1\ndef a():\n    return X\ndef b():\n    return X");
+
+    buffer.replace("def a():\n", "def a():\n    # hello\n");
+    assert_eq!(buffer.doc.rebound, 1, "only `a` changed");
+    buffer.check(
+        r#"
+X: constant(uint256) = 1
+^ X decl
+def a():
+    # hello
+    return X
+           ^ X read
+def b():
+    return X
+           ^ X read
+"#,
+    );
+
+    buffer.replace("X: constant", "Y: constant");
+    assert_eq!(
+        buffer.doc.rebound, 3,
+        "renaming a global rebinds every item"
+    );
+    buffer.check(
+        r#"
+Y: constant(uint256) = 1
+def a():
+    # hello
+    return X
+           ^ none
+def b():
+    return X
+           ^ none
+"#,
+    );
+}
+
+#[test]
+fn opening_a_string_relexes_the_rest_of_the_file() {
+    let mut buffer = Buffer::open("def f(a: uint256):\n    #\n    return a");
+
+    buffer.replace("#", r#"""""#);
+    buffer.check(
+        r#"
+def f(a: uint256):
+      ^ a decl
+    """
+    return a
+           ^ none
+"#,
+    );
+
+    buffer.replace(r#"""""#, "#");
+    buffer.check(
+        r#"
+def f(a: uint256):
+      ^ a decl
+    #
+    return a
+           ^ a read
+"#,
+    );
+}
+
+#[test]
+fn a_batch_with_an_invalid_edit_is_rejected_whole() {
+    // CRLF line endings, and a crab that takes two UTF-16 units: `x` on line 1 is at column 14.
+    let mut doc = Document::open("def f(x: uint256):\r\n    foo(\"🦀\", x)\r\n", 1);
+    let param = [(pos(0, 6), Declare), (pos(1, 14), Read)];
+    assert_eq!(occurrences(&doc, pos(0, 6)), param);
+
+    // Column 10 is between the crab's two UTF-16 units, so even the valid rename is dropped.
+    let split_crab = change(pos(1, 10), pos(1, 11), "");
+    let rename = change(pos(0, 6), pos(0, 7), "y");
+    assert!(doc.change(vec![rename, split_crab], 2).is_none());
+    assert_eq!(doc.version, 1);
+    assert_eq!(occurrences(&doc, pos(0, 6)), param);
+
+    // Edits in a batch apply in order: `"🦀"` becomes `"a"`, then `x` becomes `y` on both lines.
+    let batch = vec![
+        change(pos(1, 9), pos(1, 11), "a"),
+        change(pos(1, 13), pos(1, 14), "y"),
+        change(pos(0, 6), pos(0, 7), "y"),
+    ];
+    doc.change(batch, 3).unwrap();
+    assert_eq!(
+        occurrences(&doc, pos(0, 6)),
+        [(pos(0, 6), Declare), (pos(1, 13), Read)]
+    );
+
+    // A version older than the current one is ignored.
     assert!(
-        d.change(vec![edit(0, 6, 7, "y"), edit(1, 10, 11, "")], 2)
+        doc.change(vec![change(pos(1, 0), pos(1, 0), "#")], 2)
             .is_none()
     );
-    assert_eq!(d.version, 1);
-    group(&d, &[(0, 6, Declare), (1, 14, Read)]);
-    d.change(
-        vec![
-            edit(1, 9, 11, "a"),
-            edit(1, 13, 14, "y"),
-            edit(0, 6, 7, "y"),
-        ],
-        3,
-    )
-    .unwrap();
-    group(&d, &[(0, 6, Declare), (1, 13, Read)]);
-    assert!(d.change(vec![edit(1, 0, 0, "#")], 2).is_none());
+}
+
+fn pos(line: u32, column: u32) -> Position {
+    Position::new(line, column)
 }
 
 #[test]
-fn incomplete_expression_does_not_consume_next_function() {
-    let d = Document::open(
-        "def broken():\n    self.f(\ndef f(y: uint256):\n    return y",
-        1,
-    );
-    group(&d, &[(1, 9, Read), (2, 4, Declare)]);
-    group(&d, &[(2, 6, Declare), (3, 11, Read)]);
-}
-
-#[test]
-fn comment_change_in_triple_string_relexes_suffix() {
-    let mut d = Document::open("def f(a: uint256):\n    #\n    return a", 1);
-    d.change(vec![edit(1, 4, 5, "\"\"\"")], 2).unwrap();
-    group(&d, &[(0, 6, Declare)]);
-    d.change(vec![edit(1, 4, 7, "#")], 3).unwrap();
-    group(&d, &[(0, 6, Declare), (2, 11, Read)]);
-}
-
-#[test]
-fn duplicate_names_are_ambiguous() {
-    let d = Document::open("x: uint256\nx: uint256\ndef f():\n    self.x = 2", 1);
-    assert!(d.occurrences(pos(3, 9)).is_empty());
-}
-
-#[test]
-fn mapping_writes_and_key_reads() {
-    let d = Document::open(
-        "balances: HashMap[address, uint256]\ndef f(who: address):\n    self.balances[who] += 1",
-        1,
-    );
-    group(&d, &[(0, 0, Declare), (2, 9, Write)]);
-    group(&d, &[(1, 6, Declare), (2, 18, Read)]);
-}
-
-#[test]
-fn event_flag_interface() {
-    let d = Document::open(
-        "event Sent:\n    amt: uint256\nflag State:\n    OK\ninterface Coin:\n    def symbol() -> String[20]: view\ndef f(c: Coin):\n    log Sent(amt=1)\n    s: State = State.OK\n    staticcall c.symbol()",
-        1,
-    );
-    group(&d, &[(1, 4, Declare), (7, 13, Write)]);
-    group(&d, &[(3, 4, Declare), (8, 21, Read)]);
-    group(&d, &[(5, 8, Declare), (9, 17, Read)]);
-}
-
-#[test]
-fn incremental_matches_reopening_every_snapshot() {
+fn typing_a_file_matches_reopening_it_after_every_keystroke() {
     let text = include_str!("../examples/counter.vy");
-    let mut doc = Document::open("", 0);
-    let mut version = 0;
-    for (n, line) in text.split('\n').enumerate() {
-        if n > 0 {
-            let prev = text.split('\n').nth(n - 1).unwrap().len() as u32;
-            version += 1;
-            doc.change(vec![edit(n as u32 - 1, prev, prev, "\n")], version)
-                .unwrap();
-        }
-        for (col, c) in line.char_indices() {
-            version += 1;
-            doc.change(
-                vec![edit(n as u32, col as u32, col as u32, &c.to_string())],
-                version,
-            )
-            .unwrap();
-            let snapshot = text.split('\n').take(n).map(|s| s.len() + 1).sum::<usize>() + col + 1;
-            let fresh = Document::open(&text[..snapshot], version);
-            assert_eq!(doc.tokens(), fresh.tokens());
-            for (r, source) in text[..snapshot].lines().enumerate() {
-                for c in 0..source.len() {
-                    let p = pos(r as u32, c as u32);
-                    let sites = |d: &Document| {
-                        d.occurrences(p)
-                            .iter()
-                            .map(|s| (s.range, s.access))
-                            .collect::<Vec<_>>()
-                    };
-                    assert_eq!(sites(&doc), sites(&fresh));
-                }
-            }
+    let mut buffer = Buffer::open("");
+    for character in text.chars() {
+        buffer.append(&character.to_string());
+        let fresh = Document::open(&buffer.text, buffer.version);
+        assert_eq!(
+            buffer.doc.tokens(),
+            fresh.tokens(),
+            "tokens of {:?}",
+            buffer.text
+        );
+        for (offset, _) in buffer.text.char_indices() {
+            let p = position(&buffer.text, offset);
+            assert_eq!(
+                occurrences(&buffer.doc, p),
+                occurrences(&fresh, p),
+                "occurrences at {p:?} in {:?}",
+                buffer.text
+            );
         }
     }
 }
 
+// ---------------------------------------------------------------------------
+// Semantic tokens
+// ---------------------------------------------------------------------------
+
+/// Decoded semantic tokens: (line, text, token type, modifiers separated by spaces).
 fn semantic_tokens<'a>(
     doc: &Document,
     source: &'a str,
-) -> Vec<(usize, &'a str, &'static str, u32)> {
+) -> Vec<(usize, &'a str, &'static str, String)> {
     let mut line = 0;
-    let mut col = 0;
-    let mut tokens = Vec::new();
+    let mut column = 0;
     let data = doc.tokens();
     let (chunks, remainder) = data.as_chunks::<5>();
     assert!(remainder.is_empty());
-    for &[delta, offset, length, kind, flags] in chunks {
-        line += delta as usize;
-        col = if delta == 0 { col } else { 0 } + offset as usize;
-        let text = &source.lines().nth(line).unwrap()[col..col + length as usize];
-        tokens.push((line, text, LEGEND[kind as usize], flags));
-    }
-    tokens
+    chunks
+        .iter()
+        .map(|&[delta_line, delta_column, length, kind, flags]| {
+            line += delta_line as usize;
+            column = if delta_line == 0 { column } else { 0 } + delta_column as usize;
+            let text = &source.lines().nth(line).unwrap()[column..column + length as usize];
+            let modifiers = analysis::MODIFIERS
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| flags & (1 << bit) != 0)
+                .map(|(_, name)| *name)
+                .collect::<Vec<_>>()
+                .join(" ");
+            (line, text, LEGEND[kind as usize], modifiers)
+        })
+        .collect()
 }
 
 #[test]
-fn constant_semantic_tokens() {
-    let source = "LIMIT: public(constant(uint256)) = 5
+fn constants_are_readonly_static_properties() {
+    let source = "\
+LIMIT: public(constant(uint256)) = 5
 RATE: constant(uint256) = 2
 OWNER: immutable(address)
 def f():
@@ -229,24 +553,31 @@ def g(LIMIT: uint256):
         .into_iter()
         .filter(|(_, text, _, _)| matches!(*text, "LIMIT" | "RATE" | "OWNER"))
         .collect();
+    let row = |line, text, kind, modifiers: &str| (line, text, kind, modifiers.to_owned());
     assert_eq!(
         names,
         [
-            (0, "LIMIT", "property", 13),
-            (1, "RATE", "property", 13),
-            (2, "OWNER", "property", 5),
-            (4, "LIMIT", "property", 12),
-            (4, "RATE", "property", 12),
-            (5, "LIMIT", "parameter", 1),
-            (6, "LIMIT", "parameter", 0),
+            row(0, "LIMIT", "property", "declaration readonly static"),
+            row(1, "RATE", "property", "declaration readonly static"),
+            row(2, "OWNER", "property", "declaration readonly"),
+            row(4, "LIMIT", "property", "readonly static"),
+            row(4, "RATE", "property", "readonly static"),
+            row(5, "LIMIT", "parameter", "declaration"),
+            row(6, "LIMIT", "parameter", ""),
         ]
     );
-    group(&doc, &[(0, 0, Declare), (4, 11, Read)]);
+    let declaration = at(source, "$LIMIT: public");
+    let read = at(source, "return $LIMIT + RATE");
+    assert_eq!(
+        occurrences(&doc, read),
+        [(declaration, Declare), (read, Read)]
+    );
 }
 
 #[test]
-fn immutable_semantic_tokens() {
-    let source = "OWNER: public(immutable(address))
+fn immutables_are_readonly_until_they_become_constants() {
+    let source = "\
+OWNER: public(immutable(address))
 @deploy
 def __init__():
     OWNER = msg.sender
@@ -254,33 +585,45 @@ def owner() -> address:
     return OWNER
 def local(OWNER: address) -> address:
     return OWNER";
-    let mut doc = Document::open(source, 1);
     let owners = |doc: &Document, source: &str| {
         semantic_tokens(doc, source)
             .into_iter()
             .filter(|(_, text, _, _)| *text == "OWNER")
-            .map(|(line, _, kind, flags)| (line, kind, flags))
+            .map(|(line, _, kind, modifiers)| (line, kind, modifiers))
             .collect::<Vec<_>>()
     };
+    let row = |line, kind, modifiers: &str| (line, kind, modifiers.to_owned());
+
+    let mut buffer = Buffer::open(source);
     assert_eq!(
-        owners(&doc, source),
+        owners(&buffer.doc, source),
         [
-            (0, "property", 5),
-            (3, "property", 4),
-            (5, "property", 4),
-            (6, "parameter", 1),
-            (7, "parameter", 0),
+            row(0, "property", "declaration readonly"),
+            row(3, "property", "readonly"),
+            row(5, "property", "readonly"),
+            row(6, "parameter", "declaration"),
+            row(7, "parameter", ""),
         ]
     );
-    group(&doc, &[(0, 0, Declare), (3, 4, Write), (5, 11, Read)]);
-    doc.change(vec![edit(0, 14, 23, "constant")], 2).unwrap();
-    let updated = source.replace("immutable", "constant");
-    assert_eq!(owners(&doc, &updated)[2], (5, "property", 12));
+    let declaration = at(source, "$OWNER: public");
+    let write = at(source, "    $OWNER = msg");
+    let read = at(source, "return $OWNER\ndef local");
+    assert_eq!(
+        occurrences(&buffer.doc, read),
+        [(declaration, Declare), (write, Write), (read, Read)]
+    );
+
+    buffer.replace("immutable", "constant");
+    assert_eq!(
+        owners(&buffer.doc, &buffer.text)[2],
+        row(5, "property", "readonly static")
+    );
 }
 
 #[test]
-fn builtin_semantic_tokens() {
-    let source = "def f():
+fn builtins_are_default_library_tokens() {
+    let source = "\
+def f():
     assert msg.sender == tx.origin
     return convert(len(msg.data), uint256) + block.timestamp + MAX_UINT256
 def g(msg: Foo, len: uint256):
@@ -291,113 +634,169 @@ def g(msg: Foo, len: uint256):
         .filter(|(line, text, _, _)| {
             matches!(line, 1 | 2 | 4) && !matches!(*text, "return" | "+" | "assert" | "==")
         })
-        .map(|(_, text, kind, flags)| (text, kind, flags))
+        .map(|(_, text, kind, modifiers)| (text, kind, modifiers))
         .collect();
+    let row = |text, kind, modifiers: &str| (text, kind, modifiers.to_owned());
     assert_eq!(
         tokens,
         [
-            ("msg", "keyword", 2),
-            ("sender", "property", 14),
-            ("tx", "keyword", 2),
-            ("origin", "property", 14),
-            ("convert", "function", 2),
-            ("len", "function", 2),
-            ("msg", "keyword", 2),
-            ("data", "property", 14),
-            ("uint256", "type", 2),
-            ("block", "keyword", 2),
-            ("timestamp", "property", 14),
-            ("MAX_UINT256", "property", 14),
-            ("msg", "parameter", 0),
-            ("len", "parameter", 0),
-            ("chain", "keyword", 2),
-            ("id", "property", 14),
-            ("self", "keyword", 0),
-            ("balance", "property", 6),
+            // def f(): environment variables and builtin functions
+            row("msg", "keyword", "defaultLibrary"),
+            row("sender", "property", "defaultLibrary readonly static"),
+            row("tx", "keyword", "defaultLibrary"),
+            row("origin", "property", "defaultLibrary readonly static"),
+            row("convert", "function", "defaultLibrary"),
+            row("len", "function", "defaultLibrary"),
+            row("msg", "keyword", "defaultLibrary"),
+            row("data", "property", "defaultLibrary readonly static"),
+            row("uint256", "type", "defaultLibrary"),
+            row("block", "keyword", "defaultLibrary"),
+            row("timestamp", "property", "defaultLibrary readonly static"),
+            row("MAX_UINT256", "property", "defaultLibrary readonly static"),
+            // def g(msg, len): parameters shadow the builtins
+            row("msg", "parameter", ""),
+            row("len", "parameter", ""),
+            row("chain", "keyword", "defaultLibrary"),
+            row("id", "property", "defaultLibrary readonly static"),
+            row("self", "keyword", ""),
+            row("balance", "property", "defaultLibrary readonly"),
         ]
     );
-    assert!(doc.occurrences(pos(1, 11)).is_empty());
-    assert!(doc.occurrences(pos(2, 11)).is_empty());
+    assert_eq!(occurrences(&doc, at(source, "assert $msg")), []);
+    assert_eq!(occurrences(&doc, at(source, "return $convert")), []);
 }
 
-fn hover_text(d: &Document, line: u32, col: u32) -> String {
-    let hover = d.hover(pos(line, col), &MarkupKind::PlainText).unwrap();
+// ---------------------------------------------------------------------------
+// Hover
+// ---------------------------------------------------------------------------
+
+/// The plain-text hover at `p`, if any.
+fn hover(doc: &Document, p: Position) -> Option<String> {
+    let hover = doc.hover(p, &MarkupKind::PlainText)?;
     let lsp_types::HoverContents::Markup(content) = hover.contents else {
         panic!("expected hover markup")
     };
-    content.value
+    Some(content.value)
 }
 
 #[test]
-fn hover_resolves_docs_and_tracks_edits() {
-    let mut doc = Document::open(include_str!("../examples/natspec.vy"), 1);
-    let call = hover_text(&doc, 20, 18);
-    assert_eq!(call, hover_text(&doc, 7, 4));
+fn hover_shows_natspec_and_follows_edits() {
+    let mut buffer = Buffer::open(include_str!("../examples/natspec.vy"));
+    let hover_on = |buffer: &Buffer, pattern| hover(&buffer.doc, at(&buffer.text, pattern));
+
+    let quote = hover_on(&buffer, "self.$_quote");
+    assert_eq!(quote, hover_on(&buffer, "def $_quote"));
     assert_eq!(
-        call,
-        "def _quote(amount: uint256) -> uint256:\n\n@notice Calculate the total with fees.\n@dev The fee is added once per quote.\n@param amount Amount before fees.\n@return Total amount due."
+        quote.unwrap(),
+        "\
+def _quote(amount: uint256) -> uint256:
+
+@notice Calculate the total with fees.
+@dev The fee is added once per quote.
+@param amount Amount before fees.
+@return Total amount due."
     );
     assert_eq!(
-        hover_text(&doc, 15, 25),
+        hover_on(&buffer, "self.$fee").unwrap(),
         "fee: public(uint256)\n\n@notice Amount added to every quote."
     );
     assert_eq!(
-        hover_text(&doc, 15, 11),
+        hover_on(&buffer, "return $amount + self.fee").unwrap(),
         "def _quote(amount: uint256) -> uint256:\n\n@param amount Amount before fees."
     );
     assert_eq!(
-        hover_text(&doc, 20, 23),
+        hover_on(&buffer, "_quote($amount)").unwrap(),
         "def quote(amount: uint256) -> uint256:"
     );
-    assert!(doc.hover(pos(9, 14), &MarkupKind::PlainText).is_none());
-    assert!(doc.hover(pos(20, 22), &MarkupKind::PlainText).is_none());
-    doc.change(vec![edit(9, 12, 21, "Compute")], 2).unwrap();
-    assert!(hover_text(&doc, 20, 18).contains("@notice Compute the total"));
+    assert_eq!(
+        hover_on(&buffer, "@notice $Calculate"),
+        None,
+        "inside a docstring"
+    );
+    assert_eq!(hover_on(&buffer, "_quote$(amount)"), None, "on punctuation");
+
+    buffer.replace("Calculate", "Compute");
+    assert!(
+        hover_on(&buffer, "self.$_quote")
+            .unwrap()
+            .contains("@notice Compute the total")
+    );
 }
 
 #[test]
-fn hover_multiline_params_and_decorated_comments() {
-    let doc = Document::open(
-        "# @notice Find a value.\n# @param ab Other value.\n# @param a First\n#   value.\n@external\n@view\ndef find(\n    a: uint256,\n    ab: uint256\n) -> uint256:\n    return a",
-        1,
+fn hover_joins_multiline_params_and_reads_comments_above_decorators() {
+    let source = "\
+# @notice Find a value.
+# @param ab Other value.
+# @param a First
+#   value.
+@external
+@view
+def find(
+    a: uint256,
+    ab: uint256
+) -> uint256:
+    return a";
+    let doc = Document::open(source, 1);
+    let param = hover(&doc, at(source, "return $a")).unwrap();
+    assert_eq!(
+        Some(&param),
+        hover(&doc, at(source, "    $a: uint256")).as_ref()
     );
-    let text = hover_text(&doc, 10, 11);
-    assert_eq!(text, hover_text(&doc, 7, 4));
-    assert!(text.ends_with("\n\n@param a First value."));
-    assert!(hover_text(&doc, 6, 4).contains("@notice Find a value."));
+    assert!(param.ends_with("\n\n@param a First value."), "{param}");
+    assert!(
+        hover(&doc, at(source, "def $find"))
+            .unwrap()
+            .contains("@notice Find a value.")
+    );
 }
 
 #[test]
 fn hover_ignores_unrelated_strings_and_ambiguous_names() {
-    let doc = Document::open(
-        "x: uint256\nx: uint256\ndef f():\n    self.x = 2\n    log Something(\"@notice unrelated\")\ndef g():\n    '''Plain documentation.'''\n    pass",
-        1,
+    let source = "\
+x: uint256
+x: uint256
+def f():
+    self.x = 2
+    log Something(\"@notice unrelated\")
+def g():
+    '''Plain documentation.'''
+    pass";
+    let doc = Document::open(source, 1);
+    assert_eq!(hover(&doc, at(source, "self.$x")), None);
+    assert_eq!(hover(&doc, at(source, "def $f")).unwrap(), "def f():");
+    assert_eq!(
+        hover(&doc, at(source, "def $g")).unwrap(),
+        "def g():\n\nPlain documentation."
     );
-    assert!(doc.hover(pos(3, 9), &MarkupKind::PlainText).is_none());
-    assert_eq!(hover_text(&doc, 2, 4), "def f():");
-    assert_eq!(hover_text(&doc, 5, 4), "def g():\n\nPlain documentation.");
 }
 
 #[test]
-fn hover_preserves_comment_boundaries() {
-    let doc = Document::open(
-        "# @version ^0.4.1\n# @notice Stored value.\nx: uint256 # ordinary comment\ny: uint256 # @notice Another value.\ndef f():\n    # implementation note\n    return self.y",
-        1,
-    );
+fn hover_only_uses_natspec_comments() {
+    let source = "\
+# @version ^0.4.1
+# @notice Stored value.
+x: uint256 # ordinary comment
+y: uint256 # @notice Another value.
+def f():
+    # implementation note
+    return self.y";
+    let doc = Document::open(source, 1);
     assert_eq!(
-        hover_text(&doc, 2, 0),
+        hover(&doc, at(source, "$x: uint256")).unwrap(),
         "x: uint256\n\n@notice Stored value."
     );
     assert_eq!(
-        hover_text(&doc, 6, 16),
+        hover(&doc, at(source, "self.$y")).unwrap(),
         "y: uint256\n\n@notice Another value."
     );
-    assert_eq!(hover_text(&doc, 4, 4), "def f():");
+    assert_eq!(hover(&doc, at(source, "def $f")).unwrap(), "def f():");
 }
 
 #[test]
 fn builtin_hover_explains_types_and_capabilities() {
-    let source = "@payable
+    let source = "\
+@payable
 def f(n: uint256):
     raw_call(msg.sender, msg.data)
     assert msg.value >= n
@@ -405,28 +804,34 @@ def f(n: uint256):
     assert chain.id == 1
     assert tx.origin != self";
     let doc = Document::open(source, 1);
-    assert!(hover_text(&doc, 0, 1).contains("msg.value"));
-    assert!(hover_text(&doc, 1, 10).contains("256-bit unsigned"));
-    let call = hover_text(&doc, 2, 4);
-    assert!(call.contains("raw_call(to: address, data: Bytes"));
-    assert!(call.contains("revert_on_failure=False"));
-    assert!(call.contains("(bool, Bytes[N])"));
-    assert!(hover_text(&doc, 2, 13).contains("msg.value: uint256"));
-    assert!(hover_text(&doc, 2, 17).contains("msg.sender: address"));
-    assert!(hover_text(&doc, 2, 29).contains("compile-time constant"));
-    assert!(hover_text(&doc, 3, 15).contains("payable"));
-    assert!(hover_text(&doc, 4, 17).contains("block.timestamp: uint256"));
-    assert!(hover_text(&doc, 5, 17).contains("chain.id: uint256"));
-    assert!(hover_text(&doc, 6, 14).contains("tx.origin: address"));
-    assert!(hover_text(&doc, 6, 24).contains("self.balance: uint256"));
-    assert!(doc.hover(pos(2, 16), &MarkupKind::PlainText).is_none());
-    assert!(doc.hover(pos(2, 12), &MarkupKind::PlainText).is_none());
+    let hover_on = |pattern| hover(&doc, at(source, pattern)).unwrap_or_default();
+
+    assert!(hover_on("@$payable").contains("msg.value"));
+    assert!(hover_on("n: $uint256").contains("256-bit unsigned"));
+    let raw_call = hover_on("$raw_call");
+    assert!(raw_call.contains("raw_call(to: address, data: Bytes"));
+    assert!(raw_call.contains("revert_on_failure=False"));
+    assert!(raw_call.contains("(bool, Bytes[N])"));
+    assert!(hover_on("($msg.sender").contains("msg.value: uint256"));
+    assert!(hover_on("msg.$sender").contains("msg.sender: address"));
+    assert!(hover_on("msg.$data").contains("compile-time constant"));
+    assert!(hover_on("msg.$value").contains("payable"));
+    assert!(hover_on("block.$timestamp").contains("block.timestamp: uint256"));
+    assert!(hover_on("chain.$id").contains("chain.id: uint256"));
+    assert!(hover_on("tx.$origin").contains("tx.origin: address"));
+    assert!(hover_on("!= $self").contains("self.balance: uint256"));
+    assert_eq!(hover(&doc, at(source, "msg$.sender")), None, "on the dot");
+    assert_eq!(
+        hover(&doc, at(source, "raw_call$(")),
+        None,
+        "on the parenthesis"
+    );
 }
 
 #[test]
-fn builtin_hover_respects_bindings_and_token_boundaries() {
-    let doc = Document::open(
-        "def f(msg: Foo, len: uint256):
+fn builtin_hover_yields_to_bindings_strings_and_comments() {
+    let source = "\
+def f(msg: Foo, len: uint256):
     return msg.sender + len + other.max()
 def g():
     return \"len(msg.data)\" # block.timestamp
@@ -434,40 +839,56 @@ def h():
     return self.balance
 balance: uint256
 def k():
-    return shift(1, 2)",
-        1,
+    return shift(1, 2)";
+    let doc = Document::open(source, 1);
+    let hover_on = |pattern| hover(&doc, at(source, pattern));
+
+    // Parameters named like builtins shadow them.
+    assert!(
+        hover_on("return $msg.sender")
+            .unwrap()
+            .starts_with("def f(")
     );
-    assert!(hover_text(&doc, 1, 11).starts_with("def f("));
-    assert!(hover_text(&doc, 1, 24).starts_with("def f("));
-    assert!(doc.hover(pos(1, 15), &MarkupKind::PlainText).is_none());
-    assert!(doc.hover(pos(1, 36), &MarkupKind::PlainText).is_none());
-    assert!(doc.hover(pos(3, 12), &MarkupKind::PlainText).is_none());
-    assert!(doc.hover(pos(3, 31), &MarkupKind::PlainText).is_none());
-    assert_eq!(hover_text(&doc, 5, 16), "balance: uint256");
-    assert!(hover_text(&doc, 8, 11).contains("Deprecated"));
-    assert!(doc.hover(pos(100, 0), &MarkupKind::PlainText).is_none());
+    assert!(hover_on("+ $len +").unwrap().starts_with("def f("));
+    assert_eq!(hover_on("msg.$sender + len"), None);
+    assert_eq!(hover_on("other.$max"), None);
+    // Builtin names inside strings and comments are text.
+    assert_eq!(hover_on("\"$len(msg.data)"), None);
+    assert_eq!(hover_on("# $block"), None);
+    // A declared state variable wins over the builtin `self.balance`.
+    assert_eq!(hover_on("self.$balance").unwrap(), "balance: uint256");
+    assert!(hover_on("$shift").unwrap().contains("Deprecated"));
+    assert_eq!(hover(&doc, pos(100, 0)), None, "past the end of the file");
 }
 
 #[test]
-fn markdown_hover_blocks() {
-    let doc = Document::open(
-        "def f():\n    \"\"\"@notice Check [link](demo) <value>.\"\"\"\n    raw_call(msg.sender, msg.data)",
-        1,
-    );
-    let markdown = |line, col| {
-        let hover = doc.hover(pos(line, col), &MarkupKind::Markdown).unwrap();
+fn markdown_hover_escapes_docs_and_fences_code() {
+    let source = "\
+def f():
+    \"\"\"@notice Check [link](demo) <value>.\"\"\"
+    raw_call(msg.sender, msg.data)";
+    let doc = Document::open(source, 1);
+    let markdown = |pattern| {
+        let hover = doc
+            .hover(at(source, pattern), &MarkupKind::Markdown)
+            .unwrap();
         let lsp_types::HoverContents::Markup(content) = hover.contents else {
             panic!("expected hover markup")
         };
         content.value
     };
-    assert!(markdown(0, 4).contains(r"Check \[link\](demo) \<value\>."));
-    assert!(markdown(2, 4).starts_with("```vyper\nraw_call(\n    to: address,\n    data: Bytes,"));
-    assert!(markdown(2, 13).contains("```vyper\nmsg.sender: address\nmsg.value: uint256"));
-    assert_eq!(
-        hover_format(
-            &json!({"capabilities":{"textDocument":{"hover":{"contentFormat":["plaintext","markdown"]}}}})
-        ),
-        MarkupKind::PlainText
+    assert!(markdown("def $f").contains(r"Check \[link\](demo) \<value\>."));
+    assert!(
+        markdown("$raw_call")
+            .starts_with("```vyper\nraw_call(\n    to: address,\n    data: Bytes,")
     );
+    assert!(markdown("($msg.sender").contains("```vyper\nmsg.sender: address\nmsg.value: uint256"));
+}
+
+#[test]
+fn hover_prefers_plain_text_when_the_client_lists_it_first() {
+    let init = json!({
+        "capabilities": {"textDocument": {"hover": {"contentFormat": ["plaintext", "markdown"]}}}
+    });
+    assert_eq!(hover_format(&init), MarkupKind::PlainText);
 }
