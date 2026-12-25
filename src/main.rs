@@ -68,6 +68,7 @@ fn query(
     if !matches!(
         method,
         "textDocument/definition"
+            | "textDocument/implementation"
             | "textDocument/completion"
             | "textDocument/hover"
             | "textDocument/references"
@@ -102,6 +103,7 @@ fn query(
         }
         "textDocument/hover" => json!(docs.hover(uri, pos, format)),
         "textDocument/definition" => docs.definition(uri, pos),
+        "textDocument/implementation" => docs.implementations(uri, pos),
         "textDocument/references" => docs.references(
             uri,
             pos,
@@ -140,6 +142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "positionEncoding": "utf-16",
         "textDocumentSync": { "openClose": true, "change": TextDocumentSyncKind::INCREMENTAL },
         "definitionProvider": true,
+        "implementationProvider": true,
         "completionProvider": { "triggerCharacters": [".", "@"] },
         "hoverProvider": true,
         "referencesProvider": true,

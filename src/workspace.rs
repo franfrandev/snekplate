@@ -1,5 +1,5 @@
 //! Open buffers shadow disk snapshots. Only reference searches enumerate the workspace.
-use crate::analysis::{Access, Document, Import, Modules, Site};
+use crate::analysis::{Access, Document, Import, Modules, Role, Site};
 use crate::builtins;
 use crate::syntax::{self, Kind};
 use lsp_types::{CompletionItem, Hover, MarkupKind, Position, Range};
@@ -17,6 +17,16 @@ fn path(uri: &str) -> Option<PathBuf> {
     }
     url.to_file_path().ok()
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Search {
+    Exact,
+    Usages,
+    Implementations,
+}
+
+// A symbol keeps its defining file even when accessed through an alias.
+type Symbol = (String, String);
 
 struct Snapshot {
     modified: SystemTime,
@@ -283,30 +293,149 @@ impl Workspace {
         sources
     }
 
-    /// Every site of the symbol at `pos`, in every file that can see it.
-    fn every(&mut self, uri: &str, pos: Position) -> Vec<(String, Site)> {
+    /// Resolve an explicit export to the original module declaration.
+    fn implementation(&self, file: &str, name: &str) -> Option<Symbol> {
+        let doc = self.document(file);
+        if doc.external_member(name).is_some() {
+            return Some((file.into(), name.into()));
+        }
+        let mut exports = doc.directive("exports").into_iter().filter_map(|site| {
+            let (origin, key) = doc.symbol(site.range.start)?;
+            let target = origin?;
+            if (key == name
+                || (key.is_empty() && doc.word(site.range.start) == Some("__interface__")))
+                && self.document(target).external_member(name).is_some()
+            {
+                Some((target.into(), name.into()))
+            } else {
+                None
+            }
+        });
+        let first = exports.next()?;
+        exports.next().is_none().then_some(first)
+    }
+
+    /// Expand only via explicit implements clauses, never by workspace-wide spelling.
+    fn related(
+        &self,
+        file: &str,
+        query: &Symbol,
+        search: Search,
+        symbols: &mut BTreeSet<Symbol>,
+        hits: &mut Vec<(String, Site)>,
+    ) {
+        let doc = self.document(file);
+        let name = query.1.rsplit('.').next().unwrap();
+        for site in doc.directive("implements") {
+            let pos = site.range.start;
+            let Some((origin, owner)) = doc.symbol(pos) else {
+                continue;
+            };
+            let target = origin.unwrap_or(file);
+            let interface = self.document(target);
+            let module = owner.is_empty() && doc.word(pos) == Some("__interface__");
+            if owner.is_empty() {
+                if !module && !target.ends_with(".vyi") {
+                    continue;
+                }
+            } else if !interface.is_interface(owner) {
+                continue;
+            }
+            if search == Search::Implementations && target == query.0 && owner == query.1 {
+                hits.push((file.into(), site));
+                continue;
+            }
+            if name.is_empty() {
+                continue;
+            }
+            let key = if owner.is_empty() {
+                name.into()
+            } else {
+                format!("{owner}.{name}")
+            };
+            if module {
+                if interface.external_member(&key).is_none() {
+                    continue;
+                }
+            } else if !interface
+                .declaration_site(&key)
+                .is_some_and(|s| s.role == Role::Function)
+            {
+                continue;
+            }
+            let method = (target.to_owned(), key);
+            let Some(body) = self.implementation(file, name) else {
+                continue;
+            };
+            if &method == query {
+                symbols.insert(body);
+            } else if search == Search::Usages && &body == query {
+                symbols.insert(method);
+            }
+        }
+    }
+
+    fn every(&mut self, uri: &str, pos: Position, search: Search) -> Vec<(String, Site)> {
         let doc = self.document(uri);
         let Some((origin, key)) = doc.symbol(pos) else {
-            let sites = doc.occurrences(pos).iter();
-            return sites.map(|s| (uri.to_owned(), *s)).collect();
+            if search == Search::Implementations {
+                return vec![];
+            }
+            return doc
+                .occurrences(pos)
+                .iter()
+                .map(|s| (uri.to_owned(), *s))
+                .collect();
         };
-        let target = origin.unwrap_or(uri).to_owned();
-        let key = key.to_owned();
+        let query = (origin.unwrap_or(uri).to_owned(), key.to_owned());
         let mut sources = self.sources();
-        sources.insert(target.clone());
+        sources.insert(query.0.clone());
         let mut all = vec![];
-        for file in sources {
-            self.link(&file);
-            let origin = (file != target).then_some(target.as_str());
-            let sites = self.document(&file).sites(origin, &key).iter();
-            all.extend(sites.map(|s| (file.clone(), *s)));
+        let mut symbols = BTreeSet::new();
+        for file in &sources {
+            self.link(file);
+            if search != Search::Exact {
+                self.related(file, &query, search, &mut symbols, &mut all);
+            }
         }
+        if search == Search::Implementations {
+            for (file, key) in symbols {
+                if let Some(site) = self.document(&file).declaration_site(&key) {
+                    all.push((file, site));
+                }
+            }
+        } else {
+            symbols.insert(query);
+            sources.extend(symbols.iter().map(|(target, _)| target.clone()));
+            let selected: BTreeSet<_> = symbols
+                .iter()
+                .map(|(target, key)| (target.as_str(), key.as_str()))
+                .collect();
+            for file in sources {
+                let sites = self.document(&file).matching_sites(|origin, key| {
+                    selected.contains(&(origin.unwrap_or(&file), key))
+                });
+                all.extend(sites.map(|s| (file.clone(), s)));
+            }
+        }
+        all.sort_by(|(a, x), (b, y)| (a, x.range.start).cmp(&(b, y.range.start)));
+        all.dedup_by(|(a, x), (b, y)| a == b && x.range == y.range);
         all
+    }
+
+    pub fn implementations(&mut self, uri: &str, pos: Position) -> Value {
+        Value::Array(
+            self.every(uri, pos, Search::Implementations)
+                .into_iter()
+                .filter(|(file, s)| !(file == uri && contains(s, pos)))
+                .map(|(file, s)| json!({"uri":file,"range":s.range}))
+                .collect(),
+        )
     }
 
     pub fn references(&mut self, uri: &str, pos: Position, include_decl: bool) -> Value {
         let results = self
-            .every(uri, pos)
+            .every(uri, pos, Search::Usages)
             .into_iter()
             .filter(|(file, s)| {
                 (include_decl || s.access != Access::Declare) && !(file == uri && contains(s, pos))
@@ -356,7 +485,7 @@ impl Workspace {
             }
         }
         let mut changes: BTreeMap<String, BTreeMap<Position, Range>> = BTreeMap::new();
-        for (file, site) in self.every(uri, pos) {
+        for (file, site) in self.every(uri, pos, Search::Exact) {
             changes
                 .entry(file)
                 .or_default()

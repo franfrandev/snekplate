@@ -1502,3 +1502,203 @@ fn completion_follows_imports_and_unsaved_module_edits() {
         ["amount"]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Interface usages
+// ---------------------------------------------------------------------------
+
+fn locations(results: Value) -> Vec<(String, Position)> {
+    results
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["uri"].as_str().unwrap().into(),
+                serde_json::from_value(r["range"]["start"].clone()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn scoreboard_implementation_is_found_from_an_unopened_contract() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/multi_file");
+    let uri = |file: &str| {
+        url::Url::from_file_path(root.join(file))
+            .unwrap()
+            .to_string()
+    };
+    let mut ws = Workspace::new(&json!({"rootUri":uri("")}));
+    let api = uri("interfaces/IScoreboard.vyi");
+    let main = uri("scoreboard.vy");
+    let interface = include_str!("../examples/multi_file/interfaces/IScoreboard.vyi");
+    let contract = include_str!("../examples/multi_file/scoreboard.vy");
+    let method = at(interface, "def $score");
+    let body = at(contract, "def $score");
+    let call = at(contract, "other.$score");
+    ws.open(api.clone(), Document::open(interface, 1));
+    assert_eq!(
+        locations(request(&mut ws, &api, method, "implementation")),
+        [(main.clone(), body)]
+    );
+    assert_eq!(
+        locations(request(&mut ws, &api, method, "references")),
+        [(main.clone(), body), (main.clone(), call)]
+    );
+    ws.open(main.clone(), Document::open(contract, 1));
+    assert_eq!(
+        locations(request(&mut ws, &main, body, "references")),
+        [(api.clone(), method), (main.clone(), call)]
+    );
+    assert_eq!(
+        locations(ws.references(&main, body, false)),
+        [(main.clone(), call)]
+    );
+    assert_eq!(
+        locations(request(&mut ws, &main, call, "implementation")),
+        [(main.clone(), body)]
+    );
+    assert_eq!(request(&mut ws, &main, call, "definition")["uri"], api);
+    let edits = rename(&mut ws, &main, body, "read_score").unwrap();
+    assert_eq!(edits["changes"].as_object().unwrap().len(), 1);
+    assert_eq!(edits["changes"][&main].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn implemented_interfaces_follow_aliases_and_edits_without_matching_by_name_alone() {
+    let mut ws = Workspace::default();
+    let api = project_uri("views/Token.vyi");
+    let caller = project_uri("views/Caller.vy");
+    let a = project_uri("views/A.vy");
+    let b = project_uri("views/B.vy");
+    let signature = "def supply() -> uint256: view";
+    let first = "import Token as T\nimplements: T\n@external\n@view\ndef supply() -> uint256:\n    return 1";
+    let second = "from . import Token\nimplements: Token\nsupply: public(uint256)";
+    let call =
+        "import Token as Asset\ndef f(addr: address):\n    return staticcall Asset(addr).supply()";
+    for (file, text) in [
+        ("Token.vyi", signature),
+        ("Other.vyi", signature),
+        ("A.vy", first),
+        ("B.vy", second),
+        ("Caller.vy", call),
+        (
+            "OtherImpl.vy",
+            "import Other\nimplements: Other\nsupply: public(uint256)",
+        ),
+        (
+            "Private.vy",
+            "import Token\nimplements: Token\n@internal\ndef supply():\n    pass",
+        ),
+        (
+            "Missing.vy",
+            "import MissingAPI\nimplements: MissingAPI\nsupply: public(uint256)",
+        ),
+        (
+            "Unrelated.vy",
+            "import Token\n# implements: Token\nsupply: public(uint256)",
+        ),
+    ] {
+        ws.open(
+            project_uri(&format!("views/{file}")),
+            Document::open(text, 1),
+        );
+    }
+    let method = at(signature, "def $supply");
+    let getter = at(second, "$supply:");
+    let body = at(first, "def $supply");
+    assert_eq!(
+        locations(request(&mut ws, &api, method, "implementation")),
+        [(a.clone(), body), (b.clone(), getter)]
+    );
+    assert_eq!(
+        locations(request(
+            &mut ws,
+            &caller,
+            at(call, "import $Token"),
+            "implementation"
+        )),
+        [
+            (a.clone(), at(first, "implements: $T")),
+            (b.clone(), at(second, "implements: $Token")),
+            // The clause is present even though the method is still private.
+            (project_uri("views/Private.vy"), pos(1, 12))
+        ]
+    );
+    assert_eq!(
+        locations(request(&mut ws, &b, getter, "references")),
+        [
+            (caller.clone(), at(call, ").$supply")),
+            (api.clone(), method)
+        ]
+    );
+    ws.buffer(&a)
+        .unwrap()
+        .change(vec![change(pos(1, 0), pos(2, 0), "")], 2)
+        .unwrap();
+    assert_eq!(
+        locations(request(&mut ws, &api, method, "implementation")),
+        [(b.clone(), getter)]
+    );
+    ws.buffer(&api)
+        .unwrap()
+        .change(vec![change(pos(0, 4), pos(0, 10), "amount")], 2)
+        .unwrap();
+    assert_eq!(request(&mut ws, &b, getter, "references"), json!([]));
+}
+
+#[test]
+fn inline_and_qualified_interfaces_link_explicit_exports() {
+    let mut ws = Workspace::default();
+    let local = project_uri("inline.vy");
+    let text = "interface Reader:\n    def read() -> uint256: view\nimplements: Reader\n@external\n@view\ndef read() -> uint256:\n    return 0\ndef check(r: Reader):\n    return staticcall r.read()";
+    ws.open(local.clone(), Document::open(text, 1));
+    let p = at(text, "    def $read");
+    let body = at(text, "@view\ndef $read");
+    assert_eq!(
+        locations(request(&mut ws, &local, p, "references")),
+        [(local.clone(), body), (local.clone(), at(text, "r.$read"))]
+    );
+    let lib = project_uri("reader.vy");
+    ws.open(
+        lib.clone(),
+        Document::open("@external\n@view\ndef read() -> uint256:\n    return 2", 1),
+    );
+    let wrapper =
+        "import inline as api\nimport reader\nimplements: api.Reader\nexports: reader.read";
+    ws.open(project_uri("wrapper.vy"), Document::open(wrapper, 1));
+    assert_eq!(
+        locations(request(&mut ws, &local, p, "implementation")),
+        [(local.clone(), body), (lib.clone(), pos(2, 4))]
+    );
+    assert_eq!(
+        locations(request(&mut ws, &local, body, "implementation")),
+        []
+    );
+}
+
+#[test]
+fn module_interface_usages_are_deduplicated_and_skip_private_members() {
+    let mut ws = Workspace::default();
+    let api = project_uri("original.vy");
+    let other = project_uri("replacement.vy");
+    let source = "@external\ndef ping():\n    pass\n@internal\ndef helper():\n    pass";
+    let implementation = "import original as base\nimplements: base.__interface__\n@external\ndef ping():\n    pass\n@external\ndef helper():\n    pass";
+    ws.open(api.clone(), Document::open(source, 1));
+    ws.open(other.clone(), Document::open(implementation, 1));
+    let method = at(source, "def $ping");
+    assert_eq!(
+        locations(request(&mut ws, &api, method, "implementation")),
+        [(other.clone(), at(implementation, "def $ping"))]
+    );
+    assert_eq!(
+        request(&mut ws, &api, at(source, "def $helper"), "implementation"),
+        json!([])
+    );
+    ws.open(project_uri("wrapper_a.vy"), Document::open("import original\nimport replacement\nimplements: original.__interface__\nexports: replacement.__interface__", 1));
+    assert_eq!(
+        locations(request(&mut ws, &api, method, "references")),
+        [(other, at(implementation, "def $ping"))]
+    );
+}
