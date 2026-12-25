@@ -21,6 +21,12 @@ fn stdio_markdown_hover_and_prepare_rename() {
     );
 }
 
+fn module_uri(name: &str) -> String {
+    url::Url::from_file_path(std::env::temp_dir().join("snekplate modules").join(name))
+        .unwrap()
+        .to_string()
+}
+
 fn check_navigation(capabilities: Value, format: &str) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_snekplate"))
         .arg("--stdio")
@@ -218,11 +224,6 @@ fn check_navigation(capabilities: Value, format: &str) {
         assert!(value.starts_with("Vyper builtin function\nconvert("));
     }
     assert!(send(14, "textDocument/definition", builtin).is_null());
-    let module_uri = |name: &str| {
-        url::Url::from_file_path(std::env::temp_dir().join("snekplate modules").join(name))
-            .unwrap()
-            .to_string()
-    };
     let lib = module_uri("lib.vy");
     let caller = module_uri("caller.vy");
     for (file, text) in [
@@ -506,13 +507,13 @@ fn pull_diagnostics_are_full_reports_without_duplicate_push_notifications() {
 
 #[test]
 fn diagnostics_update_importers_when_a_module_changes() {
-    let contract = "file:///contracts/main.vy";
-    let module = "file:///contracts/lib.vy";
+    let contract = module_uri("main.vy");
+    let module = module_uri("lib.vy");
     for pull in [false, true] {
         let messages = run_session(pull, |send| {
             for (uri, text) in [
-                (module, "amount: uint256"),
-                (contract, "import lib\ndef f():\n    return lib.value"),
+                (&module, "amount: uint256"),
+                (&contract, "import lib\ndef f():\n    return lib.value"),
             ] {
                 send(
                     0,
