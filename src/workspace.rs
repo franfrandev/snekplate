@@ -1,8 +1,10 @@
 //! Open buffers shadow disk snapshots. Only reference searches enumerate the workspace.
 use crate::analysis::{Access, Document, Import, Modules, Site};
+use crate::builtins;
+use crate::syntax::{self, Kind};
 use lsp_types::{CompletionItem, Hover, MarkupKind, Position, Range};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -281,33 +283,114 @@ impl Workspace {
         sources
     }
 
-    pub fn references(&mut self, uri: &str, pos: Position, include_decl: bool) -> Value {
-        let mut results = vec![];
-        let mut collect = |file: &str, sites: &[Site]| {
-            for s in sites {
-                if (include_decl || s.access != Access::Declare)
-                    && !(file == uri && contains(s, pos))
-                {
-                    results.push(json!({"uri":file,"range":s.range}));
-                }
-            }
-        };
+    /// Every site of the symbol at `pos`, in every file that can see it.
+    fn every(&mut self, uri: &str, pos: Position) -> Vec<(String, Site)> {
         let doc = self.document(uri);
-        if let Some((origin, key)) = doc.symbol(pos) {
-            let target = origin.unwrap_or(uri).to_owned();
-            let key = key.to_owned();
-            let mut sources = self.sources();
-            sources.insert(target.clone());
-            for file in sources {
-                self.link(&file);
-                let origin = (file != target).then_some(target.as_str());
-                collect(&file, self.document(&file).sites(origin, &key));
-            }
-        } else {
-            collect(uri, doc.occurrences(pos));
+        let Some((origin, key)) = doc.symbol(pos) else {
+            let sites = doc.occurrences(pos).iter();
+            return sites.map(|s| (uri.to_owned(), *s)).collect();
+        };
+        let target = origin.unwrap_or(uri).to_owned();
+        let key = key.to_owned();
+        let mut sources = self.sources();
+        sources.insert(target.clone());
+        let mut all = vec![];
+        for file in sources {
+            self.link(&file);
+            let origin = (file != target).then_some(target.as_str());
+            let sites = self.document(&file).sites(origin, &key).iter();
+            all.extend(sites.map(|s| (file.clone(), *s)));
         }
+        all
+    }
+
+    pub fn references(&mut self, uri: &str, pos: Position, include_decl: bool) -> Value {
+        let results = self
+            .every(uri, pos)
+            .into_iter()
+            .filter(|(file, s)| {
+                (include_decl || s.access != Access::Declare) && !(file == uri && contains(s, pos))
+            })
+            .map(|(file, s)| json!({"uri":file,"range":s.range}))
+            .collect();
         Value::Array(results)
     }
+
+    /// The range and current name of a renameable symbol at `pos`. Modules, builtins and
+    /// reserved names such as `__init__` stay as they are.
+    pub fn prepare_rename(
+        &self,
+        uri: &str,
+        pos: Position,
+    ) -> Result<Option<(Range, &str)>, String> {
+        let doc = self.document(uri);
+        let Some(range) = doc.range_at(pos) else {
+            return Ok(None);
+        };
+        if matches!(doc.symbol(pos), Some((_, ""))) {
+            return Err("Renaming a module means renaming its file".into());
+        }
+        let name = doc.word(range.start).ok_or("Nothing to rename here")?;
+        if reserved(name) {
+            return Err(format!("`{name}` is a reserved name"));
+        }
+        Ok(Some((range, name)))
+    }
+
+    pub fn rename(&mut self, uri: &str, pos: Position, name: &str) -> Result<Value, String> {
+        let Some((_, old)) = self.prepare_rename(uri, pos)? else {
+            return Err("Nothing to rename here".into());
+        };
+        if old != name {
+            if !identifier(name) {
+                return Err(format!("`{name}` is not a valid Vyper name"));
+            }
+            if reserved(name) {
+                return Err(format!("`{name}` is a reserved name"));
+            }
+            let (target, declaration) = self
+                .declaration(uri, pos)
+                .ok_or("The declaration could not be found")?;
+            if self.document(target).conflicts(declaration.start, name) {
+                return Err(format!("`{name}` is already used in this scope"));
+            }
+        }
+        let mut changes: BTreeMap<String, BTreeMap<Position, Range>> = BTreeMap::new();
+        for (file, site) in self.every(uri, pos) {
+            changes
+                .entry(file)
+                .or_default()
+                .insert(site.range.start, site.range);
+        }
+        let changes: serde_json::Map<_, _> = changes
+            .into_iter()
+            .map(|(file, ranges)| {
+                let edits = ranges
+                    .into_values()
+                    .map(|range| json!({"range":range,"newText":name}))
+                    .collect();
+                (file, Value::Array(edits))
+            })
+            .collect();
+        Ok(json!({ "changes": changes }))
+    }
+}
+
+fn identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && matches!(&syntax::parse(name)[0].tokens[..], [t] if t.kind == Kind::Name)
+}
+
+/// Dunder methods and builtin names cannot be declared, so they cannot be rename targets.
+fn reserved(name: &str) -> bool {
+    (name.starts_with("__") && name.ends_with("__"))
+        || builtins::function(name).is_some()
+        || builtins::constant(name).is_some()
+        || builtins::environment(name).is_some()
 }
 
 fn contains(site: &Site, pos: Position) -> bool {

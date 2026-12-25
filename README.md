@@ -17,7 +17,7 @@ It's alpha software: expect missing features and the occasional wrong result.
 | Semantic highlighting | ✅ Supported |
 | Navigation across Vyper modules and interfaces | ✅ Supported |
 | Completion | ✅ Supported |
-| Rename | ❌ Not supported |
+| Rename across files | ✅ Supported |
 | Diagnostics | ❌ Not supported |
 | Formatting | ❌ Not supported |
 
@@ -33,6 +33,7 @@ Open [examples/multi_file](examples/multi_file) as a project and start in [score
 
 - Use **Go to definition** on `credit` in `exports: (bank.credit, bonus.claim)` to jump to [ledger.vy](examples/multi_file/lib/ledger.vy). Hover over `credit` to see its NatSpec.
 - Run **Find references** on the `points` declaration in the ledger. Look for `bank.points` in the scoreboard and `ledger.points` in [bonus.vy](examples/multi_file/lib/bonus.vy), even if the bonus file is closed.
+- Use **Rename** on `points` to update the declaration and every `bank.points` and `ledger.points` together.
 - In `ahead_of`, go to the definition of `score` in `other.score(player)`. It opens [IScoreboard.vyi](examples/multi_file/interfaces/IScoreboard.vyi), where the other board's interface is declared.
 
 Snekplate resolves `import` and `from ... import` relative to the importing file, then searches the editor's workspace folders for absolute imports. Leading dots such as `from ..lib import ledger` select a relative path. In each directory, `.vy` takes precedence over `.vyi`. Unsaved buffers override the corresponding files on disk.

@@ -58,7 +58,13 @@ fn query(
     method: &str,
     p: &Value,
     format: &MarkupKind,
-) -> Result<Value, ErrorCode> {
+) -> Result<Value, (ErrorCode, String)> {
+    let invalid = || {
+        (
+            ErrorCode::InvalidParams,
+            format!("Invalid params: {method}"),
+        )
+    };
     if !matches!(
         method,
         "textDocument/definition"
@@ -66,23 +72,34 @@ fn query(
             | "textDocument/hover"
             | "textDocument/references"
             | "textDocument/documentHighlight"
+            | "textDocument/prepareRename"
+            | "textDocument/rename"
             | "textDocument/semanticTokens/full"
     ) {
-        return Err(ErrorCode::MethodNotFound);
+        return Err((
+            ErrorCode::MethodNotFound,
+            format!("Unknown method: {method}"),
+        ));
     }
-    let uri = p["textDocument"]["uri"]
-        .as_str()
-        .ok_or(ErrorCode::InvalidParams)?;
+    let uri = p["textDocument"]["uri"].as_str().ok_or_else(invalid)?;
     let Some(doc) = docs.prepare(uri) else {
         return Ok(Value::Null);
     };
     if method == "textDocument/semanticTokens/full" {
         return Ok(json!({"data":doc.tokens()}));
     }
-    let pos: Position =
-        serde_json::from_value(p["position"].clone()).map_err(|_| ErrorCode::InvalidParams)?;
+    let pos: Position = serde_json::from_value(p["position"].clone()).map_err(|_| invalid())?;
+    let failed = |message| (ErrorCode::RequestFailed, message);
     Ok(match method {
         "textDocument/completion" => json!(docs.complete(uri, pos)),
+        "textDocument/prepareRename" => match docs.prepare_rename(uri, pos).map_err(failed)? {
+            Some((range, name)) => json!({"range":range, "placeholder":name}),
+            None => Value::Null,
+        },
+        "textDocument/rename" => {
+            let name = p["newName"].as_str().ok_or_else(invalid)?;
+            docs.rename(uri, pos, name).map_err(failed)?
+        }
         "textDocument/hover" => json!(docs.hover(uri, pos, format)),
         "textDocument/definition" => docs.definition(uri, pos),
         "textDocument/references" => docs.references(
@@ -114,7 +131,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let (conn, io) = Connection::stdio();
-    let init = conn.initialize(json!({
+    let (id, init) = conn.initialize_start()?;
+    let prepare = init
+        .pointer("/capabilities/textDocument/rename/prepareSupport")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let capabilities = json!({
         "positionEncoding": "utf-16",
         "textDocumentSync": { "openClose": true, "change": TextDocumentSyncKind::INCREMENTAL },
         "definitionProvider": true,
@@ -122,11 +144,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "hoverProvider": true,
         "referencesProvider": true,
         "documentHighlightProvider": true,
+        "renameProvider": if prepare { json!({"prepareProvider": true}) } else { json!(true) },
         "semanticTokensProvider": {
             "legend": { "tokenTypes": LEGEND, "tokenModifiers": analysis::MODIFIERS },
             "full": true
         }
-    }))?;
+    });
+    conn.initialize_finish(id, json!({ "capabilities": capabilities }))?;
     let format = hover_format(&init);
     let mut docs = Workspace::new(&init);
     for msg in &conn.receiver {
@@ -137,9 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let response = match query(&mut docs, &r.method, &r.params, &format) {
                     Ok(result) => Response::new_ok(r.id, result),
-                    Err(code) => {
-                        Response::new_err(r.id, code as i32, format!("{code:?}: {}", r.method))
-                    }
+                    Err((code, message)) => Response::new_err(r.id, code as i32, message),
                 };
                 conn.sender.send(Message::Response(response))?;
             }

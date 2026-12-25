@@ -1187,7 +1187,156 @@ fn scoreboard_example_navigates_unopened_modules_and_interface() {
         .iter()
         .map(|r| r["uri"].as_str().unwrap())
         .collect();
-    assert_eq!(files, [uri("lib/bonus.vy"), ledger, main.clone(), main]);
+    assert_eq!(
+        files,
+        [
+            uri("lib/bonus.vy"),
+            ledger.clone(),
+            main.clone(),
+            main.clone()
+        ]
+    );
+    let p = at(text, "$points: HashMap");
+    let result = rename(&mut ws, &ledger, p, "scores").unwrap();
+    let changed = result["changes"].as_object().unwrap();
+    assert_eq!(changed.len(), 3);
+    assert_eq!(edits(&result, &ledger, "scores")[0], p);
+    assert_eq!(edits(&result, &main, "scores").len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Rename
+// ---------------------------------------------------------------------------
+
+fn rename(ws: &mut Workspace, uri: &str, p: Position, name: &str) -> Result<Value, String> {
+    query(
+        ws,
+        "textDocument/rename",
+        &json!({"textDocument":{"uri":uri}, "position":p, "newName":name}),
+        &MarkupKind::PlainText,
+    )
+    .map_err(|(_, message)| message)
+}
+
+/// The starts of the edits for `uri`, all of which must insert `name`.
+fn edits(result: &Value, uri: &str, name: &str) -> Vec<Position> {
+    result["changes"][uri]
+        .as_array()
+        .unwrap_or_else(|| panic!("no edits for {uri} in {result}"))
+        .iter()
+        .map(|edit| {
+            assert_eq!(edit["newText"], name);
+            serde_json::from_value(edit["range"]["start"].clone()).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn rename_a_local_stays_in_its_function() {
+    let uri = project_uri("locals.vy");
+    let source = "def f(amount: uint256) -> uint256:\n    total: uint256 = amount\n    return total + amount\ndef g():\n    total: uint256 = 0\n    other: uint256 = total";
+    let mut ws = Workspace::default();
+    ws.open(uri.clone(), Document::open(source, 1));
+    let p = at(source, "return $total");
+    let prepared = request(&mut ws, &uri, p, "prepareRename");
+    assert_eq!(prepared["placeholder"], "total");
+    assert_eq!(prepared["range"]["start"], json!(p));
+    let result = rename(&mut ws, &uri, p, "sum").unwrap();
+    assert_eq!(
+        edits(&result, &uri, "sum"),
+        [at(source, "$total: uint256 = amount"), p]
+    );
+    let result = rename(&mut ws, &uri, at(source, "f($amount"), "value").unwrap();
+    assert_eq!(edits(&result, &uri, "value").len(), 3);
+    // `other` lives in g. A name used only in another function does not conflict.
+    assert!(rename(&mut ws, &uri, p, "other").is_ok());
+    assert_eq!(
+        rename(&mut ws, &uri, p, "amount").unwrap_err(),
+        "`amount` is already used in this scope"
+    );
+}
+
+#[test]
+fn rename_follows_members_and_modules_across_files() {
+    let main = project_uri("rename/main.vy");
+    let lib = project_uri("rename/ledger.vy");
+    let module = "struct Entry:\n    amount: uint256\n    owner: address\nLIMIT: constant(uint256) = 10\n@external\ndef credit(e: Entry) -> uint256:\n    return e.amount + LIMIT";
+    let contract = "import ledger as bank\nexports: bank.credit\ndef run():\n    x: bank.Entry = bank.Entry(amount=bank.LIMIT, owner=self)\n    y: uint256 = x.amount";
+    let mut ws = Workspace::default();
+    ws.open(lib.clone(), Document::open(module, 1));
+    ws.open(main.clone(), Document::open(contract, 1));
+
+    let result = rename(&mut ws, &main, at(contract, "bank.$credit"), "deposit").unwrap();
+    assert_eq!(edits(&result, &lib, "deposit"), [at(module, "def $credit")]);
+    assert_eq!(
+        edits(&result, &main, "deposit"),
+        [at(contract, "bank.$credit")]
+    );
+
+    let result = rename(&mut ws, &lib, at(module, "$amount: uint256"), "value").unwrap();
+    assert_eq!(
+        edits(&result, &lib, "value"),
+        [at(module, "$amount: uint256"), at(module, "e.$amount")]
+    );
+    assert_eq!(
+        edits(&result, &main, "value"),
+        [at(contract, "($amount="), at(contract, "x.$amount")]
+    );
+    // Members only compete with members of the same owner.
+    assert!(rename(&mut ws, &lib, at(module, "$amount: uint256"), "LIMIT").is_ok());
+    assert_eq!(
+        rename(&mut ws, &lib, at(module, "$amount: uint256"), "owner").unwrap_err(),
+        "`owner` is already used in this scope"
+    );
+    // A qualified use in another file cannot be captured by that file's names.
+    assert!(rename(&mut ws, &lib, at(module, "$LIMIT:"), "run").is_ok());
+    assert_eq!(
+        rename(&mut ws, &main, at(contract, "bank.$LIMIT"), "Entry").unwrap_err(),
+        "`Entry` is already used in this scope"
+    );
+}
+
+#[test]
+fn rename_refuses_modules_builtins_and_invalid_names() {
+    let main = project_uri("refuse/main.vy");
+    let source = "import lib\nfee: uint256\n@deploy\ndef __init__():\n    self.fee = len(b\"\")\n    lib.work()";
+    let mut ws = Workspace::default();
+    ws.open(
+        project_uri("refuse/lib.vy"),
+        Document::open("def work():\n    pass", 1),
+    );
+    ws.open(main.clone(), Document::open(source, 1));
+    for usage in ["import $lib", "$lib.work"] {
+        let p = at(source, usage);
+        assert_eq!(
+            rename(&mut ws, &main, p, "other").unwrap_err(),
+            "Renaming a module means renaming its file"
+        );
+    }
+    for usage in ["$len(", "    $self", "$uint256"] {
+        assert!(request(&mut ws, &main, at(source, usage), "prepareRename").is_null());
+    }
+    assert_eq!(
+        rename(&mut ws, &main, at(source, "def $__init__"), "setup").unwrap_err(),
+        "`__init__` is a reserved name"
+    );
+    let fee = at(source, "self.$fee");
+    for (name, error) in [
+        ("1fee", "`1fee` is not a valid Vyper name"),
+        ("fee rate", "`fee rate` is not a valid Vyper name"),
+        ("def", "`def` is not a valid Vyper name"),
+        ("uint8", "`uint8` is not a valid Vyper name"),
+        ("len", "`len` is a reserved name"),
+        ("__default__", "`__default__` is a reserved name"),
+        ("lib", "`lib` is already used in this scope"),
+    ] {
+        assert_eq!(rename(&mut ws, &main, fee, name).unwrap_err(), error);
+    }
+    let result = rename(&mut ws, &main, fee, "rate").unwrap();
+    assert_eq!(
+        edits(&result, &main, "rate"),
+        [at(source, "$fee: uint256"), fee]
+    );
 }
 
 // ---------------------------------------------------------------------------

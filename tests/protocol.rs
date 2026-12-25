@@ -13,7 +13,10 @@ fn stdio_navigation() {
 #[test]
 fn stdio_markdown_hover() {
     check_navigation(
-        json!({"textDocument":{"hover":{"contentFormat":["markdown","plaintext"]}}}),
+        json!({"textDocument":{
+            "hover":{"contentFormat":["markdown","plaintext"]},
+            "rename":{"prepareSupport":true}
+        }}),
         "markdown",
     );
 }
@@ -51,6 +54,15 @@ fn check_navigation(capabilities: Value, format: &str) {
         json!([".", "@"])
     );
     assert_eq!(init["capabilities"]["textDocumentSync"]["change"], 2);
+    let prepare = capabilities.pointer("/textDocument/rename/prepareSupport") == Some(&json!(true));
+    assert_eq!(
+        init["capabilities"]["renameProvider"],
+        if prepare {
+            json!({"prepareProvider": true})
+        } else {
+            json!(true)
+        }
+    );
     assert_eq!(
         init["capabilities"]["semanticTokensProvider"]["legend"]["tokenModifiers"],
         json!(["declaration", "defaultLibrary", "readonly", "static"])
@@ -86,6 +98,10 @@ fn check_navigation(capabilities: Value, format: &str) {
         lines(&send(11, "textDocument/references", declaration)),
         [6, 7, 11, 12]
     );
+    let mut rename = p.clone();
+    rename["newName"] = json!("total");
+    let edits = send(19, "textDocument/rename", rename);
+    assert_eq!(lines(&edits["changes"][uri]), [2, 6, 7, 11, 12]);
     let h = send(4, "textDocument/documentHighlight", p.clone());
     assert_eq!(
         h.as_array()
