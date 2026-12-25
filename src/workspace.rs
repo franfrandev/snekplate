@@ -1,13 +1,14 @@
 //! Open buffers shadow disk snapshots. Only reference searches enumerate the workspace.
 use crate::analysis::{Access, Document, Import, Modules, Role, Site};
 use crate::builtins;
+use crate::libraries::{Environment, Libraries};
 use crate::syntax::{self, Kind};
 use lsp_types::{CompletionItem, Hover, MarkupKind, Position, Range};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use url::Url;
 
 fn path(uri: &str) -> Option<PathBuf> {
@@ -40,10 +41,22 @@ pub struct Workspace {
     open: HashMap<String, Document>,
     buffers: HashMap<PathBuf, String>,
     disk: HashMap<String, Snapshot>,
+    search_paths: Vec<PathBuf>,
+    env: Environment,
+    libraries: Libraries,
+    discovered: Option<Instant>,
 }
+
+/// How long a failed import waits before the libraries are looked up again, so that a
+/// virtualenv created after startup is picked up without rescanning on every keystroke.
+const REDISCOVER: Duration = Duration::from_secs(5);
 
 impl Workspace {
     pub fn new(init: &Value) -> Self {
+        Self::configure(init, Environment::inherited())
+    }
+
+    pub fn configure(init: &Value, env: Environment) -> Self {
         let mut roots: Vec<_> = init["workspaceFolders"]
             .as_array()
             .into_iter()
@@ -58,10 +71,48 @@ impl Workspace {
                     .filter(|p| p.is_absolute())
             }));
         }
-        Self {
+        // Relative search paths start at the first workspace folder, like `vyper -p` from
+        // the project directory.
+        let search_paths = init["initializationOptions"]["searchPaths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|dir| {
+                let dir = Path::new(dir);
+                if dir.is_absolute() {
+                    Some(dir.to_owned())
+                } else {
+                    roots.first().map(|root| root.join(dir))
+                }
+            })
+            .collect();
+        let mut ws = Self {
             roots,
+            search_paths,
+            env,
             ..Self::default()
-        }
+        };
+        ws.discover();
+        ws
+    }
+
+    /// Let the next failed import look for libraries again at once.
+    #[cfg(test)]
+    pub fn expire_libraries(&mut self) {
+        self.discovered = None;
+    }
+
+    fn discover(&mut self) {
+        self.libraries = Libraries::discover(&self.roots, &self.search_paths, &self.env);
+        self.discovered = Some(Instant::now());
+    }
+
+    /// Whether `file` belongs to an installed package or a library outside the project.
+    /// An editable install of the project itself stays part of the project.
+    fn external(&self, file: &Path) -> bool {
+        let inside = |dirs: &[PathBuf]| dirs.iter().any(|dir| file.starts_with(dir));
+        inside(&self.libraries.external) || (inside(&self.libraries.paths) && !inside(&self.roots))
     }
 
     pub fn open(&mut self, uri: String, doc: Document) {
@@ -126,15 +177,37 @@ impl Workspace {
         };
         let mut bases = vec![base.to_owned()];
         if dots == 0 {
-            bases.extend(self.roots.iter().filter(|root| *root != base).cloned());
+            for dir in self.roots.iter().chain(&self.libraries.paths) {
+                if !bases.contains(dir) {
+                    bases.push(dir.clone());
+                }
+            }
         }
         bases
     }
 
     fn resolve(&mut self, source: &Path, import: &Import) -> Option<String> {
-        let bases = self.bases(source, import.dots);
-        for mut file in bases {
-            file.extend(&import.path);
+        let found = self.find(source, import);
+        if found.is_some() || self.discovered.is_some_and(|t| t.elapsed() < REDISCOVER) {
+            return found;
+        }
+        self.discover();
+        self.find(source, import)
+    }
+
+    fn find(&mut self, source: &Path, import: &Import) -> Option<String> {
+        let candidates = if let Some((dir, rest)) = self
+            .libraries
+            .stdlib(&import.path)
+            .filter(|_| import.dots == 0)
+        {
+            vec![dir.join(rest.iter().collect::<PathBuf>())]
+        } else {
+            let path: PathBuf = import.path.iter().collect();
+            let bases = self.bases(source, import.dots);
+            bases.into_iter().map(|base| base.join(&path)).collect()
+        };
+        for mut file in candidates {
             for ext in ["vy", "vyi"] {
                 file.set_extension(ext);
                 if let Some(uri) = self.load(&file) {
@@ -151,8 +224,25 @@ impl Workspace {
                 return vec![];
             };
             let mut candidates = BTreeSet::new();
-            for mut dir in self.bases(&source, dots) {
-                dir.extend(parts);
+            let dirs = match (dots, parts, &self.libraries.stdlib) {
+                (0, [], Some(_)) => {
+                    candidates.insert(("ethereum".to_owned(), true));
+                    self.bases(&source, dots)
+                }
+                (0, ["ethereum"], Some(_)) => {
+                    candidates.insert(("ercs".to_owned(), true));
+                    vec![]
+                }
+                _ => match self.libraries.stdlib(parts).filter(|_| dots == 0) {
+                    Some((dir, rest)) => vec![dir.join(rest.iter().collect::<PathBuf>())],
+                    None => self
+                        .bases(&source, dots)
+                        .into_iter()
+                        .map(|dir| dir.join(parts.iter().collect::<PathBuf>()))
+                        .collect(),
+                },
+            };
+            for dir in dirs {
                 let mut add = |file: &Path, folder: bool| {
                     if file == source {
                         return;
@@ -274,8 +364,14 @@ impl Workspace {
                 if kind.is_dir() {
                     let name = entry.file_name();
                     let name = name.to_string_lossy();
+                    // Installed packages are reached through imports, never by a scan.
                     if !name.starts_with('.')
-                        && !matches!(&*name, "target" | "node_modules" | "__pycache__")
+                        && !matches!(
+                            &*name,
+                            "target" | "node_modules" | "__pycache__" | "site-packages"
+                        )
+                        && !file.join("pyvenv.cfg").exists()
+                        && !self.external(&file)
                     {
                         dirs.push(file);
                     }
@@ -480,6 +576,9 @@ impl Workspace {
             let (target, declaration) = self
                 .declaration(uri, pos)
                 .ok_or("The declaration could not be found")?;
+            if path(target).is_some_and(|file| self.external(&file)) {
+                return Err("The declaration is in a library outside the project".into());
+            }
             if self.document(target).conflicts(declaration.start, name) {
                 return Err(format!("`{name}` is already used in this scope"));
             }

@@ -42,7 +42,20 @@ Snekplate follows explicit `implements` clauses for imported and inline interfac
 
 Snekplate resolves `import` and `from ... import` relative to the importing file, then searches the editor's workspace folders for absolute imports. Leading dots such as `from ..lib import ledger` select a relative path. In each directory, `.vy` takes precedence over `.vyi`. Unsaved buffers override the corresponding files on disk.
 
-Navigation follows direct imports. Snekplate doesn't load JSON ABIs or search Python's package paths, and it doesn't check whether module initialization or exports are valid.
+Navigation follows direct imports. Snekplate doesn't load JSON ABIs, and it doesn't check whether module initialization or exports are valid.
+
+## Libraries and the standard library
+
+Absolute imports that aren't in the workspace are looked up in installed Python packages, the way the Vyper compiler finds them, without running Python:
+
+1. Folders listed in the `searchPaths` initialization option, like `vyper -p`. Relative paths start at the first workspace folder.
+2. The `site-packages` of the virtualenv in `VIRTUAL_ENV`, then of a `.venv` or `venv` folder in each workspace folder. Folders that `.pth` files add, such as editable installs, follow their `site-packages`.
+
+So after `uv sync` or `pip install snekmate`, `from snekmate.utils import math` resolves to the installed `snekmate/utils/math.vy`, with completion of the import path. A virtualenv created while the server runs is picked up within a few seconds.
+
+`from ethereum.ercs import IERC20` opens the interface shipped with your Vyper installation: the project virtualenv's `vyper` package, or else the environment of the `vyper` command on `PATH`, as pip, pipx and `uv tool` install it. Without a Vyper installation, these imports stay unresolved. Vyper 0.3's `vyper.interfaces` isn't supported.
+
+Installed packages are read but never scanned for references or changed by a rename. Code in a search path inside the workspace is part of the project.
 
 ## Install
 
