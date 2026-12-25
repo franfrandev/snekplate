@@ -42,13 +42,13 @@ Navigation follows direct imports. Snekplate doesn't load JSON ABIs or search Py
 
 ## Install
 
-Download the binary for your platform from [Releases](https://github.com/franfrandev/snekplate/releases), or build it:
+Download the binary for your platform from [Releases](https://github.com/franfrandev/snekplate/releases), or build it. Releases are published as pre-releases while Snekplate is alpha.
 
 ```sh
 cargo build --release --locked
 ```
 
-Then point your editor's LSP client at the `snekplate` executable.
+Then point your editor's LSP client at the `snekplate` executable. Run `snekplate --version` to check which release you have.
 
 ## Editors
 
@@ -60,7 +60,7 @@ Then point your editor's LSP client at the `snekplate` executable.
 
 ### IntelliJ rename troubleshooting
 
-If the rename field contains `<pre><code>` or a whole declaration, cancel the dialog. IntelliJ can fall back to its generic rename dialog when the running server lacks rename support.
+If the rename field contains `<pre><code>` or a whole declaration, cancel the dialog. IntelliJ can fall back to its generic rename dialog when the running server lacks rename support. Rename needs Snekplate 0.1.1 or later; 0.1.0 doesn't support it.
 
 1. Check the Snekplate executable in **Settings → Vyper (Snekplate)** or, for a manually configured server, in LSP4IJ. For a local build, use the absolute path to `target/release/snekplate` (`snekplate.exe` on Windows).
 2. Restart Snekplate in the **Language Servers** tool window after changing the path or rebuilding. The IDE checks the server's capabilities at startup.
@@ -70,4 +70,4 @@ If the problem persists, check the LSP4IJ trace. The initialization response sho
 
 ## Where it's going
 
-The goal is IDE support for Vyper comparable to more established languages, including rename and enough error tolerance to explore old contracts without rebuilding their environment.
+The goal is IDE support for Vyper comparable to more established languages, with diagnostics, formatting, and enough error tolerance to explore old contracts without rebuilding their environment.
