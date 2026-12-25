@@ -756,6 +756,49 @@ impl Document {
         self.resolve(p).map(|(site, _)| site.range)
     }
 
+    /// The text of the token that starts at `p`.
+    pub fn word(&self, p: Position) -> Option<&str> {
+        let tokens = &self.lines.get(p.line as usize)?.tokens;
+        let token = tokens.iter().find(|t| t.col == p.character)?;
+        Some(&token.text)
+    }
+
+    /// Whether calling the declaration at `p` `name` would collide with another
+    /// declaration or capture a reference in the same scope.
+    pub fn conflicts(&self, p: Position, name: &str) -> bool {
+        let Some((_, own)) = self.resolve(p) else {
+            return false;
+        };
+        if let Some((owner, _)) = own.key.split_once('.') {
+            return self.globals.0.contains_key(&format!("{owner}.{name}"));
+        }
+        // A local only competes with names used in its own item.
+        let lines = if own.key.starts_with('#') {
+            let mut base = 0;
+            let mut span = 0..0;
+            for item in &self.items {
+                let end = base + item.lines.len() as u32;
+                if (base..end).contains(&p.line) {
+                    span = base..end;
+                    break;
+                }
+                base = end;
+            }
+            span
+        } else if self.globals.0.contains_key(name) {
+            return true;
+        } else {
+            0..self.lines.len() as u32
+        };
+        self.groups.iter().any(|g| {
+            !std::ptr::eq(g, own)
+                && (g.key.is_empty() || (g.origin.is_none() && !g.key.contains('.')))
+                && g.sites.iter().any(|s| {
+                    lines.contains(&s.range.start.line) && self.word(s.range.start) == Some(name)
+                })
+        })
+    }
+
     pub fn hover(&self, p: Position, kind: &lsp_types::MarkupKind) -> Option<lsp_types::Hover> {
         if let Some((site, group)) = self.resolve(p) {
             let declaration = group.sites.iter().find(|s| s.access == Access::Declare)?;
