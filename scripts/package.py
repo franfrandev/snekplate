@@ -4,7 +4,6 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 import tomllib
@@ -25,7 +24,6 @@ def main():
         shutil.copy("README.md", root)
         for directory in ("examples", "editor"):
             shutil.copytree(directory, root / directory)
-        subprocess.run([sys.executable, "scripts/collect-notices.py", target, root / "notices"], check=True)
         shutil.make_archive(str(archive.with_suffix("")), "zip", root)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii", newline="\n")
