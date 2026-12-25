@@ -1189,3 +1189,167 @@ fn scoreboard_example_navigates_unopened_modules_and_interface() {
         .collect();
     assert_eq!(files, [uri("lib/bonus.vy"), ledger, main.clone(), main]);
 }
+
+// ---------------------------------------------------------------------------
+// Completion
+// ---------------------------------------------------------------------------
+
+fn complete_in(ws: &mut Workspace, uri: &str, marked: &str) -> Vec<Value> {
+    let (left, right) = marked.split_once('$').unwrap();
+    let source = format!("{left}{right}");
+    ws.open(uri.into(), Document::open(&source, 1));
+    let p = position(&source, left.len());
+    let result = request(ws, uri, p, "completion");
+    result.as_array().unwrap().clone()
+}
+
+fn labels(marked: &str) -> Vec<String> {
+    complete_in(&mut Workspace::default(), "untitled:contract", marked)
+        .into_iter()
+        .map(|item| item["label"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn completion_respects_scopes_shadowing_and_initializer_order() {
+    let src = r#"def previous():
+    val_previous: uint256 = 1
+
+def f(val_param: uint256):
+    val_outer: uint256 = 2
+    if True:
+        val_inner: uint256 = 3
+    for val_i: uint256 in range(10):
+        val_now: uint256 = val$
+    val_later: uint256 = 4"#;
+    assert_eq!(labels(src), ["val_i", "val_outer", "val_param"]);
+    assert_eq!(
+        labels(&src.replace("        val_now:", "    val_now:")),
+        ["val_outer", "val_param"]
+    );
+    let shadow = "def f(convert: uint256):\n    return conv$";
+    let items = complete_in(&mut Workspace::default(), "untitled:contract", shadow);
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0]["kind"],
+        json!(lsp_types::CompletionItemKind::VARIABLE)
+    );
+    assert_eq!(items[0]["detail"], "uint256");
+}
+
+#[test]
+fn completion_selects_members_from_the_bound_receiver() {
+    let src = r#"total: uint256
+LIMIT: constant(uint256) = 4
+struct Pair:
+    left: uint256
+    right: address
+pair: Pair
+flag Mode:
+    ON
+    OFF
+interface Coin:
+    def supply() -> uint256: view
+def work(p: Pair, msg: Pair):
+    return "#;
+    let members = |suffix: &str| labels(&format!("{src}{suffix}"));
+    assert_eq!(members("self.t$"), ["total"]);
+    assert!(members("self.L$").is_empty());
+    assert_eq!(members("self.w$"), ["work"]);
+    assert_eq!(members("p.$"), ["left", "right"]);
+    assert_eq!(members("msg.$"), ["left", "right"]);
+    assert_eq!(members("self.pair.r$"), ["right"]);
+    assert_eq!(members("p.right.b$"), ["balance"]);
+    assert_eq!(members("Mode.$"), ["OFF", "ON"]);
+    assert_eq!(members("Coin(self).$"), ["supply"]);
+    assert!(members("unknown.$").is_empty());
+    assert!(members("unknown.msg.$").is_empty());
+}
+
+#[test]
+fn completion_handles_decorators_types_keywords_and_builtins() {
+    assert_eq!(labels("@ext$"), ["external"]);
+    assert_eq!(labels("from . im$"), ["import"]);
+    assert_eq!(
+        labels("event Paid:\n    value: uint256\ndef f():\n    log $"),
+        ["Paid"]
+    );
+    assert_eq!(labels("initia$"), ["initializes"]);
+    assert_eq!(labels("def f(x: uint25$"), ["uint256"]);
+    assert_eq!(labels("def f() -> bytes32$"), ["bytes32"]);
+    assert_eq!(
+        labels("struct Info:\n    x: bool\ndef f() -> In$"),
+        ["Info"]
+    );
+    assert_eq!(labels("def f():\n    return msg.s$"), ["sender"]);
+    assert_eq!(labels("def f():\n    return block.time$"), ["timestamp"]);
+    assert_eq!(labels("def f():\n    return kecc$"), ["keccak256"]);
+    assert_eq!(labels("def f():\n    return MAX_U$"), ["MAX_UINT256"]);
+    assert!(labels("def f():\n    # msg.$").is_empty());
+    assert!(labels("def f():\n    x = \"msg.$\"").is_empty());
+    assert!(labels("def f():\n    \"\"\"docs\n$\n    \"\"\"").is_empty());
+}
+
+#[test]
+fn completion_replaces_only_the_identifier_in_utf16() {
+    for marked in ["    f(\"🐍\", msg.se$nder)", "    f(\"🐍\", msg.$sender)"] {
+        let items = complete_in(&mut Workspace::default(), "untitled:contract", marked);
+        let sender = items.iter().find(|item| item["label"] == "sender").unwrap();
+        let col = "    f(\"🐍\", msg.".encode_utf16().count() as u32;
+        assert_eq!(
+            sender["textEdit"],
+            json!({"newText":"sender","range": Range::new(pos(0,col),pos(0,col+6))})
+        );
+    }
+}
+
+#[test]
+fn completion_follows_imports_and_unsaved_module_edits() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/multi_file");
+    let uri = |file: &str| {
+        url::Url::from_file_path(root.join(file))
+            .unwrap()
+            .to_string()
+    };
+    let mut ws = Workspace::new(&json!({"rootUri":uri("")}));
+    let main = uri("scoreboard.vy");
+    let ledger = uri("lib/ledger.vy");
+    let names = |ws: &mut Workspace, marked: &str| {
+        complete_in(ws, &main, marked)
+            .into_iter()
+            .map(|i| i["label"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&mut ws, "from .lib import le$"), ["ledger"]);
+    assert_eq!(names(&mut ws, "import interfaces.I$"), ["IScoreboard"]);
+    assert_eq!(
+        names(
+            &mut ws,
+            "from .interfaces import IScoreboard\ndef f(other: IScoreboard):\n    return staticcall other.$"
+        ),
+        ["score"]
+    );
+    let export = "from .lib import ledger as bank\nexports: bank.c$";
+    assert_eq!(names(&mut ws, export), ["credit"]);
+    ws.open(ledger.clone(), Document::open("def charge():\n    pass", 1));
+    assert_eq!(names(&mut ws, export), ["charge"]);
+    ws.buffer(&ledger)
+        .unwrap()
+        .change(vec![change(pos(0, 4), pos(0, 10), "claim")], 2)
+        .unwrap();
+    assert_eq!(names(&mut ws, export), ["claim"]);
+    ws.close(&ledger);
+    assert_eq!(names(&mut ws, export), ["credit"]);
+    ws.open(
+        uri("lib/new_module.vy"),
+        Document::open("struct Entry:\n    amount: uint256", 1),
+    );
+    assert_eq!(names(&mut ws, "from .lib import new$"), ["new_module"]);
+    assert_eq!(
+        names(
+            &mut ws,
+            "import lib.new_module as m\ndef f(e: m.Entry):\n    return e.$"
+        ),
+        ["amount"]
+    );
+}

@@ -55,18 +55,36 @@ impl Line {
                 .is_some_and(|t| t.kind != Kind::Punct || t.text == "@")
     }
 
+    pub fn in_triple_string(&self) -> bool {
+        self.before.triple.is_some()
+    }
+
     pub fn continued(&self) -> bool {
         self.after.depth > 0 || self.after.triple.is_some() || self.after.continued
     }
 }
 
-fn classify(s: &str) -> Kind {
-    match s {
+macro_rules! keywords {
+    ($($word:literal)|+) => {
+        pub const KEYWORDS: &[&str] = &[$($word),+];
+
+        fn is_keyword(s: &str) -> bool {
+            matches!(s, $($word)|+)
+        }
+    };
+}
+
+keywords! {
         "def" | "struct" | "event" | "interface" | "flag" | "enum" | "if" | "elif" | "else"
         | "for" | "in" | "return" | "log" | "assert" | "raise" | "break" | "continue" | "pass"
         | "and" | "or" | "not" | "True" | "False" | "import" | "from" | "as" | "extcall"
         | "staticcall" | "implements" | "initializes" | "uses" | "exports" | "self" | "public"
-        | "immutable" | "constant" | "transient" | "indexed" => Kind::Keyword,
+        | "immutable" | "constant" | "transient" | "indexed"
+}
+
+fn classify(s: &str) -> Kind {
+    match s {
+        _ if is_keyword(s) => Kind::Keyword,
         "bool" | "address" | "decimal" | "Bytes" | "String" | "DynArray" | "HashMap" => {
             Kind::Builtin
         }
@@ -201,7 +219,7 @@ pub fn parse(text: &str) -> Lines {
         .collect()
 }
 
-fn byte_at(s: &str, col: u32) -> Option<usize> {
+pub fn byte_at(s: &str, col: u32) -> Option<usize> {
     let s = s.strip_suffix('\r').unwrap_or(s);
     let mut n = 0;
     for (i, c) in s.char_indices() {
