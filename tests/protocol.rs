@@ -11,7 +11,7 @@ fn stdio_navigation() {
 }
 
 #[test]
-fn stdio_markdown_hover() {
+fn stdio_markdown_hover_and_prepare_rename() {
     check_navigation(
         json!({"textDocument":{
             "hover":{"contentFormat":["markdown","plaintext"]},
@@ -98,6 +98,36 @@ fn check_navigation(capabilities: Value, format: &str) {
         lines(&send(11, "textDocument/references", declaration)),
         [6, 7, 11, 12]
     );
+    if prepare {
+        // IntelliJ may request hover before opening the rename dialog.
+        // Only the identifier belongs in the editable name field.
+        let mut local = json!({"textDocument":{"uri":uri},"position":{"line":6,"character":7}});
+        let hover = send(20, "textDocument/hover", local.clone());
+        assert_eq!(hover["contents"]["kind"], format);
+        assert!(
+            hover["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("previous: uint256 = self.balance")
+        );
+        let prepared = send(21, "textDocument/prepareRename", local.clone());
+        assert_eq!(
+            prepared,
+            json!({
+                "placeholder": "previous",
+                "range": {"start":{"line":6,"character":4},"end":{"line":6,"character":12}}
+            })
+        );
+        local["newName"] = json!("earlier");
+        let edits = send(22, "textDocument/rename", local);
+        assert_eq!(
+            edits["changes"][uri],
+            json!([
+                {"range":prepared["range"],"newText":"earlier"},
+                {"range":{"start":{"line":7,"character":19},"end":{"line":7,"character":27}},"newText":"earlier"}
+            ])
+        );
+    }
     let mut rename = p.clone();
     rename["newName"] = json!("total");
     let edits = send(19, "textDocument/rename", rename);

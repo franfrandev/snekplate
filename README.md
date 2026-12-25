@@ -58,6 +58,16 @@ Then point your editor's LSP client at the `snekplate` executable.
 | VS Code | 🚧 Extension coming next |
 | Other LSP clients | ✅ Point the client at the `snekplate` executable |
 
+### IntelliJ rename troubleshooting
+
+If the rename field contains `<pre><code>` or a whole declaration, cancel the dialog. IntelliJ can fall back to its generic rename dialog when the running server lacks rename support.
+
+1. Check the Snekplate executable in **Settings → Vyper (Snekplate)** or, for a manually configured server, in LSP4IJ. For a local build, use the absolute path to `target/release/snekplate` (`snekplate.exe` on Windows).
+2. Restart Snekplate in the **Language Servers** tool window after changing the path or rebuilding. The IDE checks the server's capabilities at startup.
+3. Open [counter.vy](examples/counter.vy), place the caret on `previous`, and invoke **Rename**. The field should contain only `previous`.
+
+If the problem persists, check the LSP4IJ trace. The initialization response should include `renameProvider`. When the client sends `textDocument/prepareRename`, the response for this example should include `"placeholder": "previous"`.
+
 ## Where it's going
 
 The goal is IDE support for Vyper comparable to more established languages, including rename and enough error tolerance to explore old contracts without rebuilding their environment.
