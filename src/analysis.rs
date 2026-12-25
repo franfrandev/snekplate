@@ -1,4 +1,5 @@
-//! Single-file binding. Each item stores relative positions so it can move after edits.
+//! Item-level binding against local declarations and imported module snapshots.
+//! Each item stores relative positions so it can move after edits.
 
 use crate::builtins::{self, Builtin};
 use crate::syntax::{self, Kind, Line, Lines, Token};
@@ -19,6 +20,7 @@ pub enum Role {
     Member,
     Constant,
     Immutable,
+    Module,
 }
 
 impl Role {
@@ -28,6 +30,7 @@ impl Role {
             Self::Constant => (Self::Property as u32, flags | STATIC | READONLY),
             // Immutables are set once per deployment.
             Self::Immutable => (Self::Property as u32, flags | READONLY),
+            Self::Module => (NAMESPACE, flags),
             // The other variants are in LEGEND order.
             _ => (self as u32, flags),
         }
@@ -47,8 +50,9 @@ const STRING: u32 = 9;
 const COMMENT: u32 = 10;
 const DECORATOR: u32 = 11;
 const OPERATOR: u32 = 12;
+const NAMESPACE: u32 = 13;
 
-pub const LEGEND: [&str; 13] = [
+pub const LEGEND: [&str; 14] = [
     "variable",
     "parameter",
     "property",
@@ -62,10 +66,12 @@ pub const LEGEND: [&str; 13] = [
     "comment",
     "decorator",
     "operator",
+    "namespace",
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Binding {
+    origin: Option<Arc<str>>,
     key: String,
     role: Role,
     ty: String,
@@ -119,7 +125,7 @@ fn statements(lines: &[Arc<Line>]) -> Vec<Statement<'_>> {
 }
 
 #[derive(Default, Clone, PartialEq, Eq)]
-struct Globals(HashMap<String, Option<Binding>>);
+pub struct Globals(HashMap<String, Option<Binding>>);
 
 impl Globals {
     fn lookup(&self, k: &str) -> Option<&Binding> {
@@ -128,6 +134,7 @@ impl Globals {
 
     fn insert(&mut self, key: String, role: Role, ty: &str) {
         let b = Binding {
+            origin: None,
             key: key.clone(),
             role,
             ty: ty.into(),
@@ -137,6 +144,129 @@ impl Globals {
             .entry(key)
             .and_modify(|slot| *slot = None)
             .or_insert(Some(b));
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Import {
+    pub alias: String,
+    pub path: Vec<String>,
+    pub dots: usize,
+    leaf: usize,
+}
+
+impl Import {
+    fn parse(s: &[Word<'_>]) -> Option<Self> {
+        let from = match name(s, 0) {
+            "from" => true,
+            "import" => false,
+            _ => return None,
+        };
+        let mut i = 1;
+        while name(s, i) == "." {
+            i += 1;
+        }
+        let dots = i - 1;
+        let mut path = vec![];
+        if !from || name(s, i) != "import" {
+            loop {
+                let t = s.get(i)?.token;
+                if t.kind != Kind::Name {
+                    return None;
+                }
+                path.push(t.text.clone());
+                i += 1;
+                if name(s, i) != "." {
+                    break;
+                }
+                i += 1;
+            }
+        } else if dots == 0 {
+            return None;
+        }
+        if from {
+            if name(s, i) != "import" || s.get(i + 1)?.token.kind != Kind::Name {
+                return None;
+            }
+            path.push(name(s, i + 1).into());
+            i += 2;
+        }
+        let leaf = i - 1;
+        let alias = if name(s, i) == "as" && s.get(i + 1)?.token.kind == Kind::Name {
+            i += 2;
+            name(s, i - 1)
+        } else {
+            name(s, leaf)
+        };
+        (i == s.len()).then(|| Self {
+            alias: alias.into(),
+            path,
+            dots,
+            leaf,
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Module {
+    uri: Arc<str>,
+    globals: Arc<Globals>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub struct Modules(HashMap<String, Option<Module>>);
+
+impl Modules {
+    pub fn insert(&mut self, alias: String, target: Option<(String, Arc<Globals>)>) {
+        self.0
+            .entry(alias)
+            .and_modify(|slot| *slot = None)
+            .or_insert_with(|| {
+                target.map(|(uri, globals)| Module {
+                    uri: uri.into(),
+                    globals,
+                })
+            });
+    }
+}
+
+struct Scope<'a> {
+    local: &'a Globals,
+    modules: &'a Modules,
+}
+
+impl Scope<'_> {
+    fn lookup(&self, key: &str) -> Option<Binding> {
+        let (alias, member) = key.split_once('.').unwrap_or((key, ""));
+        let Some(module) = self.modules.0.get(alias) else {
+            return self.local.lookup(key).cloned();
+        };
+        if self.local.0.contains_key(alias) {
+            return None;
+        }
+        let Module { uri, globals } = module.as_ref()?;
+        if matches!(member, "" | "__interface__" | "__at__") {
+            return Some(Binding {
+                origin: Some(uri.clone()),
+                key: String::new(),
+                role: Role::Module,
+                ty: alias.into(),
+            });
+        }
+        let mut b = globals.lookup(member)?.clone();
+        b.origin = Some(uri.clone());
+        if !b.ty.is_empty() {
+            b.ty = format!("{alias}.{}", b.ty);
+        }
+        Some(b)
+    }
+}
+
+fn type_name(s: &[Word<'_>], i: usize) -> String {
+    if name(s, i + 1) == "." && name(s, i + 2) != "__interface__" {
+        format!("{}.{}", name(s, i), name(s, i + 2))
+    } else {
+        name(s, i).into()
     }
 }
 
@@ -182,16 +312,12 @@ fn header(s: &[Word<'_>], owner: &str) -> Option<(usize, String, Role, String)> 
                 }
                 j += 2;
             }
-            (
-                0,
-                if owner.is_empty() {
-                    first.into()
-                } else {
-                    format!("{owner}.{first}")
-                },
-                role,
-                name(s, j),
-            )
+            let key = if owner.is_empty() {
+                first.into()
+            } else {
+                format!("{owner}.{first}")
+            };
+            return Some((0, key, role, type_name(s, j)));
         }
         _ => return None,
     };
@@ -200,6 +326,7 @@ fn header(s: &[Word<'_>], owner: &str) -> Option<(usize, String, Role, String)> 
 
 #[derive(Default)]
 struct Item {
+    import: Option<Import>,
     lines: Lines,
     exported: Vec<(String, Role, String)>,
     sites: Vec<(Range, Binding, Access)>,
@@ -222,14 +349,19 @@ impl Item {
             }
             exported.push((key, role, ty));
         }
+        let import = ss
+            .first()
+            .filter(|_| lines[0].indent == 0)
+            .and_then(|s| Import::parse(s));
         Self {
+            import,
             lines,
             exported,
             sites: vec![],
         }
     }
 
-    fn bind(&mut self, globals: &Globals) {
+    fn bind(&mut self, globals: &Scope<'_>) {
         self.sites.clear();
         let mut scopes: Vec<(usize, HashMap<String, Binding>)> = vec![(0, HashMap::new())];
         let mut owner = "";
@@ -250,6 +382,22 @@ impl Item {
             pending = None;
             let mut decls = HashMap::new();
             let first = name(s, 0);
+            if matches!(first, "from" | "import") {
+                if indent == 0
+                    && let Some(import) = &self.import
+                    && let Some(b) = globals
+                        .lookup(&import.alias)
+                        .filter(|b| b.role == Role::Module)
+                {
+                    if import.leaf < s.len() - 1 {
+                        self.sites
+                            .push((s[import.leaf].span(), b.clone(), Access::Read));
+                    }
+                    self.sites
+                        .push((s.last().unwrap().span(), b, Access::Declare));
+                }
+                continue;
+            }
             if (indent == 0 || !owner.is_empty())
                 && let Some((i, key, role, _)) = header(s, owner)
             {
@@ -257,12 +405,13 @@ impl Item {
                     owner = name(s, 1);
                 }
                 if let Some(b) = globals.lookup(&key) {
-                    decls.insert(i, b.clone());
+                    decls.insert(i, b);
                 }
             }
             let mut local = |i: usize, role: Role, ty: &str| {
                 let p = s[i].span().start;
                 let b = Binding {
+                    origin: None,
                     key: format!("#{}:{}", p.line, p.character),
                     role,
                     ty: ty.into(),
@@ -281,7 +430,7 @@ impl Item {
                             && s[i].token.kind == Kind::Name
                             && name(s, i + 1) == ":" =>
                         {
-                            let b = local(i, Role::Parameter, name(s, i + 2));
+                            let b = local(i, Role::Parameter, &type_name(s, i + 2));
                             if owner.is_empty() {
                                 scopes[0].1.insert(id.into(), b);
                             }
@@ -291,10 +440,14 @@ impl Item {
                 }
             } else if indent > 0 && owner.is_empty() {
                 if first == "for" && s.get(1).is_some_and(|w| w.token.kind == Kind::Name) {
-                    let ty = if name(s, 2) == ":" { name(s, 3) } else { "" };
-                    pending = Some((name(s, 1).to_owned(), local(1, Role::Variable, ty)));
+                    let ty = if name(s, 2) == ":" {
+                        type_name(s, 3)
+                    } else {
+                        String::new()
+                    };
+                    pending = Some((name(s, 1).to_owned(), local(1, Role::Variable, &ty)));
                 } else if s[0].token.kind == Kind::Name && name(s, 1) == ":" {
-                    after = Some((first.to_owned(), local(0, Role::Variable, name(s, 2))));
+                    after = Some((first.to_owned(), local(0, Role::Variable, &type_name(s, 2))));
                 }
             }
             // Match pairs once, even in a long call with many named arguments.
@@ -321,7 +474,13 @@ impl Item {
                 let id = name(s, i);
                 let def = decls.get(&i);
                 let b = if let Some(d) = def {
-                    Some(d)
+                    Some(d.clone())
+                } else if first == "initializes" && name(s, i + 1) == ":=" {
+                    // In child[dependency := supplied], the dependency name belongs
+                    // to the child. Follow the module supplied by this contract.
+                    globals
+                        .lookup(name(s, i + 2))
+                        .filter(|b| b.role == Role::Module)
                 } else if i > 0 && name(s, i - 1) == "." {
                     if i < 2 {
                         None
@@ -330,9 +489,17 @@ impl Item {
                             .lookup(id)
                             .filter(|b| matches!(b.role, Role::Function | Role::Property))
                     } else {
-                        bound[i - 2]
-                            .as_ref()
-                            .and_then(|b| globals.lookup(&format!("{}.{id}", b.ty)))
+                        // Interface casts such as Token(addr).balanceOf(...).
+                        let receiver = i - 2;
+                        let base = if name(s, receiver) == ")" {
+                            caller[receiver]
+                                .and_then(|open| open.checked_sub(1))
+                                .and_then(|j| bound[j].as_ref())
+                                .filter(|b| matches!(b.role, Role::Type | Role::Module))
+                        } else {
+                            bound[receiver].as_ref()
+                        };
+                        base.and_then(|b| globals.lookup(&format!("{}.{id}", b.ty)))
                     }
                 } else if i > 0 && matches!(name(s, i - 1), "(" | ",") && name(s, i + 1) == "=" {
                     // Named arguments to struct and event constructors.
@@ -344,10 +511,10 @@ impl Item {
                     scopes
                         .iter()
                         .rev()
-                        .find_map(|(_, m)| m.get(id))
+                        .find_map(|(_, m)| m.get(id).cloned())
                         .or_else(|| globals.lookup(id).filter(|b| b.role != Role::Property))
                 };
-                if let Some(b) = b.cloned() {
+                if let Some(b) = b {
                     // Attribute the write to the container in balances[account] += amount.
                     let mut next = i + 1;
                     while name(s, next) == "[" {
@@ -356,7 +523,7 @@ impl Item {
                     }
                     let access = if def.is_some() {
                         Access::Declare
-                    } else if is_assignment(name(s, next)) {
+                    } else if b.role != Role::Module && is_assignment(name(s, next)) {
                         Access::Write
                     } else {
                         Access::Read
@@ -384,14 +551,21 @@ pub struct Site {
     pub role: Role,
 }
 
+struct Group {
+    origin: Option<Arc<str>>,
+    key: String,
+    sites: Vec<Site>,
+}
+
 #[derive(Default)]
 pub struct Document {
     pub version: i32,
     lines: Lines,
     items: Vec<Item>,
-    globals: Globals,
+    globals: Arc<Globals>,
+    modules: Modules,
     positions: BTreeMap<Position, (Site, usize)>,
-    groups: Vec<Vec<Site>>,
+    groups: Vec<Group>,
     #[cfg(test)]
     pub rebound: usize,
 }
@@ -456,8 +630,33 @@ impl Document {
             self.items.push(item);
             start = end;
         }
-        let invalidate = globals != self.globals;
-        self.globals = globals;
+        let invalidate = globals != *self.globals;
+        if invalidate {
+            self.globals = Arc::new(globals);
+        }
+        self.index(dirty, invalidate);
+    }
+
+    pub fn imports(&self) -> impl Iterator<Item = &Import> {
+        self.items.iter().filter_map(|item| item.import.as_ref())
+    }
+
+    pub fn globals(&self) -> Arc<Globals> {
+        self.globals.clone()
+    }
+
+    pub fn link(&mut self, modules: Modules) {
+        if self.modules != modules {
+            self.modules = modules;
+            self.index(vec![true; self.items.len()], true);
+        }
+    }
+
+    fn index(&mut self, dirty: Vec<bool>, invalidate: bool) {
+        let scope = Scope {
+            local: &self.globals,
+            modules: &self.modules,
+        };
         self.positions.clear();
         self.groups.clear();
         #[cfg(test)]
@@ -468,7 +667,7 @@ impl Document {
         let mut base = 0u32;
         for (item, changed) in self.items.iter_mut().zip(dirty) {
             if changed || invalidate {
-                item.bind(&self.globals);
+                item.bind(&scope);
                 #[cfg(test)]
                 {
                     self.rebound += 1;
@@ -480,8 +679,12 @@ impl Document {
                 } else {
                     (0, b.key.as_str())
                 };
-                let group = *keys.entry(key).or_insert_with(|| {
-                    self.groups.push(vec![]);
+                let group = *keys.entry((b.origin.as_deref(), key)).or_insert_with(|| {
+                    self.groups.push(Group {
+                        origin: b.origin.clone(),
+                        key: b.key.clone(),
+                        sites: vec![],
+                    });
                     self.groups.len() - 1
                 });
                 range.start.line += base;
@@ -492,24 +695,41 @@ impl Document {
                     role: b.role,
                 };
                 self.positions.insert(range.start, (site, group));
-                self.groups[group].push(site);
+                self.groups[group].sites.push(site);
             }
             base += item.lines.len() as u32;
         }
     }
 
-    fn resolve(&self, p: Position) -> Option<(&Site, &[Site])> {
+    fn resolve(&self, p: Position) -> Option<(&Site, &Group)> {
         let (_, (site, group)) = self.positions.range(..=p).next_back()?;
         (p < site.range.end).then_some((site, &self.groups[*group]))
     }
 
+    /// Local variables have item-relative keys and never cross a file boundary.
+    pub fn symbol(&self, p: Position) -> Option<(Option<&str>, &str)> {
+        let (_, group) = self.resolve(p)?;
+        (!group.key.starts_with('#')).then_some((group.origin.as_deref(), &group.key))
+    }
+
+    pub fn sites(&self, origin: Option<&str>, key: &str) -> &[Site] {
+        self.groups
+            .iter()
+            .find(|g| g.origin.as_deref() == origin && g.key == key)
+            .map_or(&[], |g| &g.sites)
+    }
+
     pub fn occurrences(&self, p: Position) -> &[Site] {
-        self.resolve(p).map_or(&[], |(_, sites)| sites)
+        self.resolve(p).map_or(&[], |(_, group)| &group.sites)
+    }
+
+    pub fn range_at(&self, p: Position) -> Option<Range> {
+        self.resolve(p).map(|(site, _)| site.range)
     }
 
     pub fn hover(&self, p: Position, kind: &lsp_types::MarkupKind) -> Option<lsp_types::Hover> {
-        if let Some((site, sites)) = self.resolve(p) {
-            let declaration = sites.iter().find(|s| s.access == Access::Declare)?;
+        if let Some((site, group)) = self.resolve(p) {
+            let declaration = group.sites.iter().find(|s| s.access == Access::Declare)?;
             return Some(crate::hover::describe(&self.lines, declaration).render(kind, site.range));
         }
 

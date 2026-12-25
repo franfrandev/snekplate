@@ -161,6 +161,47 @@ fn check_navigation(capabilities: Value, format: &str) {
         assert!(value.starts_with("Vyper builtin function\nconvert("));
     }
     assert!(send(14, "textDocument/definition", builtin).is_null());
+    let module_uri = |name: &str| {
+        url::Url::from_file_path(std::env::temp_dir().join("snekplate modules").join(name))
+            .unwrap()
+            .to_string()
+    };
+    let lib = module_uri("lib.vy");
+    let caller = module_uri("caller.vy");
+    for (file, text) in [
+        (&lib, "@external\ndef ping():\n    pass"),
+        (&caller, "from . import lib as api\nexports: api.ping"),
+    ] {
+        send(
+            0,
+            "textDocument/didOpen",
+            json!({
+                "textDocument":{"uri":file,"languageId":"vyper","version":1,"text":text}
+            }),
+        );
+    }
+    let export = json!({"textDocument":{"uri":caller},"position":{"line":1,"character":13}});
+    let definition = send(15, "textDocument/definition", export.clone());
+    assert_eq!(definition["uri"], lib);
+    assert_eq!(
+        definition["range"]["start"],
+        json!({"line":1,"character":4})
+    );
+    assert_eq!(
+        send(16, "textDocument/references", export.clone()),
+        json!([])
+    );
+    let hover = send(17, "textDocument/hover", export);
+    assert_eq!(hover["contents"]["kind"], format);
+    assert_eq!(hover["range"]["start"], json!({"line":1,"character":13}));
+    let refs = send(
+        18,
+        "textDocument/references",
+        json!({
+            "textDocument":{"uri":lib},"position":{"line":1,"character":4}
+        }),
+    );
+    assert_eq!(refs, json!([{"uri":caller,"range":hover["range"]}]));
     send(9, "shutdown", Value::Null);
     send(0, "exit", Value::Null);
     assert!(child.wait().unwrap().success());
