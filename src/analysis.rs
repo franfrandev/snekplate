@@ -748,12 +748,83 @@ impl Document {
             .map_or(&[], |g| &g.sites)
     }
 
+    /// Scan a document once even if many contracts implement a method.
+    pub fn matching_sites(
+        &self,
+        matches: impl Fn(Option<&str>, &str) -> bool,
+    ) -> impl Iterator<Item = Site> {
+        self.groups
+            .iter()
+            .filter(move |g| !g.key.starts_with('#') && matches(g.origin.as_deref(), &g.key))
+            .flat_map(|g| g.sites.iter().copied())
+    }
+
     pub fn occurrences(&self, p: Position) -> &[Site] {
         self.resolve(p).map_or(&[], |(_, group)| &group.sites)
     }
 
     pub fn range_at(&self, p: Position) -> Option<Range> {
         self.resolve(p).map(|(site, _)| site.range)
+    }
+
+    /// Return the last bound name of each path in a top-level directive.
+    /// For `implements: api.Token` only Token identifies the interface.
+    pub fn directive(&self, keyword: &str) -> Vec<Site> {
+        let mut sites = vec![];
+        let mut base = 0;
+        for item in &self.items {
+            let first = &item.lines[0];
+            if first.indent == 0
+                && first.tokens.first().is_some_and(|t| t.text == keyword)
+                && first.tokens.get(1).is_some_and(|t| t.text == ":")
+                && let Some(s) = statements(&item.lines).first()
+            {
+                for path in s[2..].split(|w| matches!(w.token.text.as_str(), "(" | ")" | ",")) {
+                    let Some(last) = path.last() else { continue };
+                    let pos = Position::new(base + last.line, last.token.col);
+                    if let Some((site, _)) = self.resolve(pos) {
+                        sites.push(*site);
+                    }
+                }
+            }
+            base += item.lines.len() as u32;
+        }
+        sites
+    }
+
+    pub fn declaration_site(&self, key: &str) -> Option<Site> {
+        self.sites(None, key)
+            .iter()
+            .find(|s| s.access == Access::Declare)
+            .copied()
+    }
+
+    pub fn is_interface(&self, key: &str) -> bool {
+        self.declaration_site(key).is_some_and(|s| {
+            self.lines[s.range.start.line as usize]
+                .tokens
+                .first()
+                .is_some_and(|t| t.text == "interface")
+        })
+    }
+
+    /// The external ABI includes generated getters for public state variables.
+    pub fn external_member(&self, key: &str) -> Option<Site> {
+        let site = self.declaration_site(key)?;
+        let line = site.range.start.line as usize;
+        let public = match site.role {
+            Role::Function => self.lines[..line]
+                .iter()
+                .rev()
+                .filter_map(|l| l.tokens.first().map(|t| (l, t)))
+                .take_while(|(_, t)| t.text == "@" || t.kind == Kind::Comment)
+                .any(|(l, _)| l.tokens.get(1).is_some_and(|t| t.text == "external")),
+            Role::Property | Role::Constant | Role::Immutable => {
+                self.lines[line].tokens.iter().any(|t| t.text == "public")
+            }
+            _ => false,
+        };
+        public.then_some(site)
     }
 
     /// The text of the token that starts at `p`.

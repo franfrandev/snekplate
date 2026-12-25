@@ -49,6 +49,7 @@ fn check_navigation(capabilities: Value, format: &str) {
     };
     let init = send(1, "initialize", json!({"capabilities":capabilities}));
     assert_eq!(init["capabilities"]["hoverProvider"], true);
+    assert_eq!(init["capabilities"]["implementationProvider"], true);
     assert_eq!(
         init["capabilities"]["completionProvider"]["triggerCharacters"],
         json!([".", "@"])
@@ -280,6 +281,46 @@ fn check_navigation(capabilities: Value, format: &str) {
         json!({
             "newText":"ping","range":{"start":{"line":1,"character":13},"end":{"line":1,"character":15}}
         })
+    );
+    let interface = module_uri("IPing.vyi");
+    let contract = module_uri("server.vy");
+    for (file, text) in [
+        (&interface, "def ping(): nonpayable"),
+        (
+            &contract,
+            "import IPing\nimplements: IPing\n@external\ndef ping():\n    pass\ndef relay(p: IPing):\n    extcall p.ping()",
+        ),
+    ] {
+        send(
+            0,
+            "textDocument/didOpen",
+            json!({
+                "textDocument":{"uri":file,"languageId":"vyper","version":1,"text":text}
+            }),
+        );
+    }
+    let call = json!({"textDocument":{"uri":contract},"position":{"line":6,"character":15}});
+    let bodies = send(23, "textDocument/implementation", call.clone());
+    assert_eq!(
+        bodies,
+        json!([{"uri":contract,"range":{
+            "start":{"line":3,"character":4},"end":{"line":3,"character":8}
+        }}])
+    );
+    assert_eq!(send(24, "textDocument/definition", call)["uri"], interface);
+    let usages = send(
+        25,
+        "textDocument/references",
+        json!({
+            "textDocument":{"uri":contract},"position":{"line":3,"character":4},
+            "context":{"includeDeclaration":false}
+        }),
+    );
+    assert_eq!(
+        usages,
+        json!([{"uri":contract,"range":{
+            "start":{"line":6,"character":14},"end":{"line":6,"character":18}
+        }}])
     );
     send(9, "shutdown", Value::Null);
     send(0, "exit", Value::Null);
