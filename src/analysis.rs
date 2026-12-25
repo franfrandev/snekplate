@@ -1,6 +1,8 @@
 //! Item-level binding against local declarations and imported module snapshots.
 //! Each item stores relative positions so it can move after edits.
 
+mod completion;
+
 use crate::builtins::{self, Builtin};
 use crate::syntax::{self, Kind, Line, Lines, Token};
 use lsp_types::{Position, Range};
@@ -324,6 +326,86 @@ fn header(s: &[Word<'_>], owner: &str) -> Option<(usize, String, Role, String)> 
     Some((i, key, role, ty.into()))
 }
 
+/// Shared by binding and completion. A loop variable enters the next indented
+/// block, while a normal local becomes visible after its initializer.
+#[derive(Default)]
+struct Locals {
+    stack: Vec<(usize, HashMap<String, Binding>)>,
+    pending: Option<(String, Binding)>,
+}
+
+impl Locals {
+    fn enter(&mut self, indent: usize) {
+        while self.stack.last().is_some_and(|(level, _)| *level > indent) {
+            self.stack.pop();
+        }
+        if self.stack.last().is_none_or(|(level, _)| *level < indent) {
+            let mut scope = HashMap::new();
+            if let Some((key, value)) = self.pending.take() {
+                scope.insert(key, value);
+            }
+            self.stack.push((indent, scope));
+        }
+        self.pending = None;
+    }
+
+    fn declare(
+        &mut self,
+        s: &[Word<'_>],
+        indent: usize,
+        in_type: bool,
+        decls: &mut HashMap<usize, Binding>,
+    ) -> Option<(String, Binding)> {
+        let mut local = |i: usize, role: Role, ty: &str| {
+            let p = s[i].span().start;
+            let b = Binding {
+                origin: None,
+                key: format!("#{}:{}", p.line, p.character),
+                role,
+                ty: ty.into(),
+            };
+            decls.insert(i, b.clone());
+            b
+        };
+        let first = name(s, 0);
+        let mut after = None;
+        if first == "def" {
+            let mut depth = 0i32;
+            for i in 2..s.len() {
+                match name(s, i) {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    id if depth == 1 && s[i].token.kind == Kind::Name && name(s, i + 1) == ":" => {
+                        let b = local(i, Role::Parameter, &type_name(s, i + 2));
+                        if !in_type {
+                            self.stack[0].1.insert(id.into(), b);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if indent > 0 && !in_type {
+            if first == "for" && s.get(1).is_some_and(|w| w.token.kind == Kind::Name) {
+                let ty = if name(s, 2) == ":" {
+                    type_name(s, 3)
+                } else {
+                    String::new()
+                };
+                self.pending = Some((name(s, 1).to_owned(), local(1, Role::Variable, &ty)));
+            } else if s[0].token.kind == Kind::Name && name(s, 1) == ":" {
+                after = Some((first.to_owned(), local(0, Role::Variable, &type_name(s, 2))));
+            }
+        }
+        after
+    }
+
+    fn finish(&mut self, after: Option<(String, Binding)>) {
+        if let Some((k, b)) = after {
+            self.stack.last_mut().unwrap().1.insert(k, b);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Item {
     import: Option<Import>,
@@ -363,23 +445,12 @@ impl Item {
 
     fn bind(&mut self, globals: &Scope<'_>) {
         self.sites.clear();
-        let mut scopes: Vec<(usize, HashMap<String, Binding>)> = vec![(0, HashMap::new())];
+        let mut locals = Locals::default();
         let mut owner = "";
-        let mut pending = None;
         let ss = statements(&self.lines);
         for s in &ss {
             let indent = self.lines[s[0].line as usize].indent;
-            while scopes.last().unwrap().0 > indent {
-                scopes.pop();
-            }
-            if scopes.last().unwrap().0 < indent {
-                let mut scope = HashMap::new();
-                if let Some((key, value)) = pending.take() {
-                    scope.insert(key, value);
-                }
-                scopes.push((indent, scope));
-            }
-            pending = None;
+            locals.enter(indent);
             let mut decls = HashMap::new();
             let first = name(s, 0);
             if matches!(first, "from" | "import") {
@@ -408,48 +479,7 @@ impl Item {
                     decls.insert(i, b);
                 }
             }
-            let mut local = |i: usize, role: Role, ty: &str| {
-                let p = s[i].span().start;
-                let b = Binding {
-                    origin: None,
-                    key: format!("#{}:{}", p.line, p.character),
-                    role,
-                    ty: ty.into(),
-                };
-                decls.insert(i, b.clone());
-                b
-            };
-            let mut after = None;
-            if first == "def" {
-                let mut depth = 0i32;
-                for i in 2..s.len() {
-                    match name(s, i) {
-                        "(" | "[" | "{" => depth += 1,
-                        ")" | "]" | "}" => depth -= 1,
-                        id if depth == 1
-                            && s[i].token.kind == Kind::Name
-                            && name(s, i + 1) == ":" =>
-                        {
-                            let b = local(i, Role::Parameter, &type_name(s, i + 2));
-                            if owner.is_empty() {
-                                scopes[0].1.insert(id.into(), b);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            } else if indent > 0 && owner.is_empty() {
-                if first == "for" && s.get(1).is_some_and(|w| w.token.kind == Kind::Name) {
-                    let ty = if name(s, 2) == ":" {
-                        type_name(s, 3)
-                    } else {
-                        String::new()
-                    };
-                    pending = Some((name(s, 1).to_owned(), local(1, Role::Variable, &ty)));
-                } else if s[0].token.kind == Kind::Name && name(s, 1) == ":" {
-                    after = Some((first.to_owned(), local(0, Role::Variable, &type_name(s, 2))));
-                }
-            }
+            let after = locals.declare(s, indent, !owner.is_empty(), &mut decls);
             // Match pairs once, even in a long call with many named arguments.
             let mut stack = Vec::new();
             let mut caller = vec![None; s.len()];
@@ -508,7 +538,8 @@ impl Item {
                         .and_then(|j| bound[j].as_ref())
                         .and_then(|b| globals.lookup(&format!("{}.{id}", b.ty)))
                 } else {
-                    scopes
+                    locals
+                        .stack
                         .iter()
                         .rev()
                         .find_map(|(_, m)| m.get(id).cloned())
@@ -532,9 +563,7 @@ impl Item {
                     bound[i] = Some(b);
                 }
             }
-            if let Some((k, b)) = after {
-                scopes.last_mut().unwrap().1.insert(k, b);
-            }
+            locals.finish(after);
         }
     }
 }

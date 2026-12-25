@@ -1,6 +1,6 @@
 //! Open buffers shadow disk snapshots. Only reference searches enumerate the workspace.
 use crate::analysis::{Access, Document, Import, Modules, Site};
-use lsp_types::{Hover, MarkupKind, Position, Range};
+use lsp_types::{CompletionItem, Hover, MarkupKind, Position, Range};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -108,15 +108,19 @@ impl Workspace {
         Some(uri)
     }
 
-    fn resolve(&mut self, source: &Path, import: &Import) -> Option<String> {
-        let mut base = source.parent()?;
-        for _ in 1..import.dots {
-            base = base.parent()?;
-        }
+    fn bases(&self, source: &Path, dots: usize) -> Vec<PathBuf> {
+        let Some(base) = source.ancestors().nth(dots.max(1)) else {
+            return vec![];
+        };
         let mut bases = vec![base.to_owned()];
-        if import.dots == 0 {
-            bases.extend(self.roots.iter().cloned());
+        if dots == 0 {
+            bases.extend(self.roots.iter().filter(|root| *root != base).cloned());
         }
+        bases
+    }
+
+    fn resolve(&mut self, source: &Path, import: &Import) -> Option<String> {
+        let bases = self.bases(source, import.dots);
         for mut file in bases {
             file.extend(&import.path);
             for ext in ["vy", "vyi"] {
@@ -127,6 +131,56 @@ impl Workspace {
             }
         }
         None
+    }
+
+    pub fn complete(&self, uri: &str, pos: Position) -> Vec<CompletionItem> {
+        self.document(uri).complete(pos, |dots, parts| {
+            let Some(source) = path(uri) else {
+                return vec![];
+            };
+            let mut candidates = BTreeSet::new();
+            for mut dir in self.bases(&source, dots) {
+                dir.extend(parts);
+                let mut add = |file: &Path, folder: bool| {
+                    if file == source {
+                        return;
+                    }
+                    let name = if folder {
+                        file.file_name()
+                    } else if matches!(
+                        file.extension().and_then(|e| e.to_str()),
+                        Some("vy" | "vyi")
+                    ) {
+                        file.file_stem()
+                    } else {
+                        return;
+                    };
+                    if let Some(name) = name.and_then(|n| n.to_str())
+                        && name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    {
+                        candidates.insert((name.to_owned(), folder));
+                    }
+                };
+                if let Ok(entries) = fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        if let Ok(kind) = entry.file_type()
+                            && (kind.is_file() || kind.is_dir())
+                        {
+                            add(&entry.path(), kind.is_dir());
+                        }
+                    }
+                }
+                for file in self.buffers.keys() {
+                    if let Ok(relative) = file.strip_prefix(&dir)
+                        && let Some(child) = relative.iter().next()
+                    {
+                        add(&dir.join(child), relative.components().count() > 1);
+                    }
+                }
+            }
+            candidates.into_iter().collect()
+        })
     }
 
     // Only borrow the target's own declarations, never its imports. Cycles need no recursion.

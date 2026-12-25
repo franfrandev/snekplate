@@ -46,6 +46,10 @@ fn check_navigation(capabilities: Value, format: &str) {
     };
     let init = send(1, "initialize", json!({"capabilities":capabilities}));
     assert_eq!(init["capabilities"]["hoverProvider"], true);
+    assert_eq!(
+        init["capabilities"]["completionProvider"]["triggerCharacters"],
+        json!([".", "@"])
+    );
     assert_eq!(init["capabilities"]["textDocumentSync"]["change"], 2);
     assert_eq!(
         init["capabilities"]["semanticTokensProvider"]["legend"]["tokenModifiers"],
@@ -202,6 +206,35 @@ fn check_navigation(capabilities: Value, format: &str) {
         }),
     );
     assert_eq!(refs, json!([{"uri":caller,"range":hover["range"]}]));
+    // Type a partial member in the open caller and complete it over stdio.
+    send(
+        0,
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":caller,"version":2},
+            "contentChanges":[{"range":{"start":{"line":1,"character":15},"end":{"line":1,"character":17}},"text":""}]
+        }),
+    );
+    let completion = send(
+        19,
+        "textDocument/completion",
+        json!({
+            "textDocument":{"uri":caller},"position":{"line":1,"character":15},
+            "context":{"triggerKind":1}
+        }),
+    );
+    assert_eq!(completion.as_array().unwrap().len(), 1);
+    assert_eq!(completion[0]["label"], "ping");
+    assert_eq!(
+        completion[0]["kind"],
+        json!(lsp_types::CompletionItemKind::FUNCTION)
+    );
+    assert_eq!(
+        completion[0]["textEdit"],
+        json!({
+            "newText":"ping","range":{"start":{"line":1,"character":13},"end":{"line":1,"character":15}}
+        })
+    );
     send(9, "shutdown", Value::Null);
     send(0, "exit", Value::Null);
     assert!(child.wait().unwrap().success());

@@ -14,8 +14,27 @@ pub enum Builtin<'a> {
     Constant(Text),
 }
 
+// Keep completion labels and hover lookup in one catalog, including aliases.
+macro_rules! catalog {
+    ($labels:ident, $lookup:ident, $ty:ty; $($($name:literal)|+ => $docs:expr),* $(,)?) => {
+        pub const $labels: &[&str] = &[$($($name,)+)*];
+
+        fn $lookup(name: &str) -> Option<$ty> {
+            match name {
+                $($($name)|+ => Some($docs),)*
+                _ => None,
+            }
+        }
+    };
+}
+
 pub fn function(name: &str) -> Option<Builtin<'static>> {
-    let (signature, description) = match name {
+    let (signature, description) = function_docs(name)?;
+    Some(Builtin::Function(signature, description))
+}
+
+catalog! {
+    FUNCTIONS, function_docs, (Text, Text);
         "len" => (
             "(b: String | Bytes | DynArray) -> uint256",
             "Returns the current byte length of a string or byte sequence, or the element count of a dynamic array.",
@@ -202,9 +221,6 @@ pub fn function(name: &str) -> Option<Builtin<'static>> {
             "Sends debugging output to a compatible development console.",
         ),
         "breakpoint" => ("()", "Inserts a debugger breakpoint for development use."),
-        _ => return None,
-    };
-    Some(Builtin::Function(signature, description))
 }
 
 pub fn environment(name: &str) -> Option<&'static [Member]> {
@@ -300,7 +316,11 @@ pub fn environment(name: &str) -> Option<&'static [Member]> {
 }
 
 pub fn constant(name: &str) -> Option<Builtin<'static>> {
-    Some(Builtin::Constant(match name {
+    constant_docs(name).map(Builtin::Constant)
+}
+
+catalog! {
+    CONSTANTS, constant_docs, Text;
         "ZERO_ADDRESS" => "Legacy constant. Use empty(address).",
         "ZERO_BYTES32" => "Legacy constant. Use empty(bytes32).",
         "MAX_UINT256" => "Legacy constant. Use max_value(uint256).",
@@ -311,8 +331,6 @@ pub fn constant(name: &str) -> Option<Builtin<'static>> {
         "UNREACHABLE" => {
             "Marks an assertion or raise as unreachable. Failure executes the INVALID opcode."
         }
-        _ => return None,
-    }))
 }
 
 impl Builtin<'_> {
@@ -407,28 +425,29 @@ pub fn type_description(name: &str) -> Option<Documentation> {
 }
 
 pub fn decorator(name: &str) -> Option<Documentation> {
-    let description = match name {
+    Some(Documentation::builtin(
+        "decorator",
+        format!("@{name}"),
+        decorator_docs(name)?,
+    ))
+}
+
+catalog! {
+    DECORATORS, decorator_docs, Text;
         "external" => "Exposes a function through the contract ABI.",
         "internal" => "Makes a function callable from within the contract.",
         "deploy" => "Marks the __init__ constructor, which runs during deployment.",
         "pure" => {
             "Disallows reading or modifying contract state and accessing the transaction environment."
-        }
+        },
         "view" => "Allows state reads but forbids state changes.",
         "payable" => "Allows the function to receive ether and read msg.value.",
         "nonpayable" => "Rejects calls that send ether. This is the default mutability.",
         "nonreentrant" => {
             "Guards against reentry using the contract's reentrancy lock. Cannot be used on pure functions."
-        }
+        },
         "raw_return" => {
             "Returns Bytes directly without ABI encoding. Only available on external functions returning Bytes[N]."
-        }
+        },
         "reentrant" => "Opts out of the default guard enabled by the nonreentrancy pragma.",
-        _ => return None,
-    };
-    Some(Documentation::builtin(
-        "decorator",
-        format!("@{name}"),
-        description,
-    ))
 }

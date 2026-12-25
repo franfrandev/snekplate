@@ -62,6 +62,7 @@ fn query(
     if !matches!(
         method,
         "textDocument/definition"
+            | "textDocument/completion"
             | "textDocument/hover"
             | "textDocument/references"
             | "textDocument/documentHighlight"
@@ -81,6 +82,7 @@ fn query(
     let pos: Position =
         serde_json::from_value(p["position"].clone()).map_err(|_| ErrorCode::InvalidParams)?;
     Ok(match method {
+        "textDocument/completion" => json!(docs.complete(uri, pos)),
         "textDocument/hover" => json!(docs.hover(uri, pos, format)),
         "textDocument/definition" => docs.definition(uri, pos),
         "textDocument/references" => docs.references(
@@ -116,6 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "positionEncoding": "utf-16",
         "textDocumentSync": { "openClose": true, "change": TextDocumentSyncKind::INCREMENTAL },
         "definitionProvider": true,
+        "completionProvider": { "triggerCharacters": [".", "@"] },
         "hoverProvider": true,
         "referencesProvider": true,
         "documentHighlightProvider": true,
