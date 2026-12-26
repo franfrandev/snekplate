@@ -1,6 +1,6 @@
 //! Exercise the actual binary, including JSON-RPC framing and shutdown.
 
-use lsp_server::{Message, Notification, Request};
+use lsp_server::{Message, Notification, Request, Response};
 use serde_json::{Value, json};
 use std::io::BufReader;
 use std::process::{Command, Stdio};
@@ -761,4 +761,155 @@ esac
         reader.join().unwrap();
     }
     fs::remove_dir_all(temp).unwrap();
+}
+
+// The progress token is requested, begun while the compiler runs and ended
+// once diagnostics arrive. A missing or failing compiler warns the user.
+#[cfg(unix)]
+#[test]
+fn compiler_progress_and_warnings() {
+    use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc, time::Duration};
+    let temp = std::env::temp_dir().join(format!("snekplate progress {}", std::process::id()));
+    fs::create_dir_all(&temp).unwrap();
+    let compiler = temp.join("vyper");
+    fs::write(
+        &compiler,
+        r#"#!/bin/sh
+case "$(cat)" in
+  *fails*) exit 3 ;;
+  *) sleep 1; echo '{"contracts":{}}' ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let session = |compiler_path: &std::path::Path,
+                   texts: &[&str],
+                   until: &dyn Fn(&[Message]) -> bool| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_snekplate"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(Some(message)) = Message::read(&mut output) {
+                if tx.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut send = |m: Message| m.write(&mut input).unwrap();
+        send(Message::Request(Request::new(
+            1.into(),
+            "initialize".into(),
+            json!({
+                "capabilities": {"window": {"workDoneProgress": true}},
+                "initializationOptions": {"compilerPath": compiler_path}
+            }),
+        )));
+        send(Message::Notification(Notification::new(
+            "initialized".into(),
+            json!({}),
+        )));
+        let uri = module_uri("main.vy");
+        let mut messages = vec![];
+        for (version, text) in texts.iter().enumerate() {
+            let doc = json!({"uri":uri,"languageId":"vyper","text":text,"version":version});
+            if version == 0 {
+                send(Message::Notification(Notification::new(
+                    "textDocument/didOpen".into(),
+                    json!({"textDocument":doc}),
+                )));
+            } else {
+                send(Message::Notification(Notification::new(
+                    "textDocument/didChange".into(),
+                    json!({
+                        "textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":text}]
+                    }),
+                )));
+            }
+            send(Message::Notification(Notification::new(
+                "textDocument/didSave".into(),
+                json!({"textDocument":{"uri":uri}}),
+            )));
+            let start = messages.len();
+            while !until(&messages[start..]) {
+                let m = rx.recv_timeout(Duration::from_secs(5)).expect("no message");
+                if let Message::Request(r) = &m {
+                    assert_eq!(r.method, "window/workDoneProgress/create");
+                    send(Message::Response(Response::new_ok(
+                        r.id.clone(),
+                        Value::Null,
+                    )));
+                }
+                messages.push(m);
+            }
+        }
+        send(Message::Request(Request::new(
+            2.into(),
+            "shutdown".into(),
+            Value::Null,
+        )));
+        send(Message::Notification(Notification::new(
+            "exit".into(),
+            Value::Null,
+        )));
+        assert!(child.wait().unwrap().success());
+        messages
+    };
+    let method = |m: &Message| match m {
+        Message::Notification(n) => n.method.clone(),
+        Message::Request(r) => r.method.clone(),
+        Message::Response(_) => String::new(),
+    };
+    let progress = |m: &Message, kind: &str| match m {
+        Message::Notification(n) if n.method == "$/progress" => n.params["value"]["kind"] == kind,
+        _ => false,
+    };
+    let warning = |messages: &[Message]| {
+        messages.iter().find_map(|m| match m {
+            Message::Notification(n) if n.method == "window/showMessage" => {
+                Some(n.params["message"].as_str().unwrap().to_owned())
+            }
+            _ => None,
+        })
+    };
+
+    // The slow compile is still running when the token is accepted.
+    let messages = session(&compiler, &["x: uint256"], &|m| {
+        m.iter().any(|m| progress(m, "end"))
+    });
+    let order: Vec<_> = messages
+        .iter()
+        .map(method)
+        .filter(|m| !m.is_empty() && m != "textDocument/publishDiagnostics")
+        .collect();
+    assert_eq!(
+        order,
+        ["window/workDoneProgress/create", "$/progress", "$/progress"]
+    );
+    let begin = messages.iter().find(|m| progress(m, "begin")).unwrap();
+    let Message::Notification(begin) = begin else {
+        panic!()
+    };
+    assert_eq!(begin.params["value"]["message"], "Checking main.vy");
+    assert!(warning(&messages).is_none());
+
+    let messages = session(&compiler, &["fails: uint256"], &|m| warning(m).is_some());
+    let message = warning(&messages).unwrap();
+    assert!(
+        message
+            .starts_with("Vyper could not check main.vy: the compiler stopped with exit status: 3"),
+        "{message}"
+    );
+
+    let messages = session(&temp.join("absent"), &["x: uint256"], &|m| {
+        warning(m).is_some()
+    });
+    assert!(warning(&messages).unwrap().contains("absent was not found"));
+    fs::remove_dir_all(&temp).unwrap();
 }

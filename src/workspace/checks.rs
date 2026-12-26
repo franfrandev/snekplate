@@ -1,4 +1,4 @@
-use super::{Workspace, path};
+use super::{Workspace, name, path};
 use crate::compiler::{Job, Report};
 use lsp_types::Diagnostic;
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,6 +7,25 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+
+/// The outcome of saving a document.
+pub enum Check {
+    Run(Job),
+    /// Checks are off, or the document is not an open project contract.
+    Skip,
+    /// The document would be checked, but no compiler was found.
+    Missing(String),
+}
+
+impl Check {
+    #[cfg(test)]
+    pub fn job(self) -> Option<Job> {
+        match self {
+            Check::Run(job) => Some(job),
+            _ => None,
+        }
+    }
+}
 
 pub(super) struct Saved {
     inputs: BTreeSet<PathBuf>,
@@ -45,16 +64,34 @@ impl Workspace {
             .find(|file| file.is_file())
     }
 
-    pub fn save(&mut self, uri: &str) -> Option<Job> {
-        let target = path(uri)?;
+    pub fn save(&mut self, uri: &str) -> Check {
+        let Some(target) = path(uri) else {
+            return Check::Skip;
+        };
         if self.disable_checks
             || !self.open.contains_key(uri)
-            || target.extension()? != "vy"
+            || target.extension().is_none_or(|e| e != "vy")
             || self.external(&target)
         {
-            return None;
+            return Check::Skip;
         }
-        let program = self.compiler()?;
+        let Some(program) = self.compiler() else {
+            return Check::Missing(match &self.compiler_path {
+                Some(file) => format!(
+                    "The Vyper compiler at {} was not found. Only Snekplate's own checks run.",
+                    file.display()
+                ),
+                None => "No Vyper compiler was found in the virtual environment or on PATH. \
+                    Only Snekplate's own checks run. Install vyper or set compilerPath \
+                    to check contracts on save."
+                    .into(),
+            });
+        };
+        self.job(uri, target, program)
+            .map_or(Check::Skip, Check::Run)
+    }
+
+    fn job(&mut self, uri: &str, target: PathBuf, program: PathBuf) -> Option<Job> {
         let mut sources = BTreeMap::new();
         let mut missing = BTreeSet::new();
         let mut todo = vec![uri.to_owned()];
@@ -113,6 +150,20 @@ impl Workspace {
         self.checks
             .get(uri)
             .is_some_and(|s| s.diagnostics.is_none())
+    }
+
+    /// Describes the checks still running, for a progress indicator.
+    pub fn progress(&self) -> Option<String> {
+        let mut names = self
+            .checks
+            .iter()
+            .filter(|(_, s)| s.diagnostics.is_none())
+            .map(|(uri, _)| name(uri));
+        let first = names.next()?;
+        Some(match names.count() {
+            0 => format!("Checking {first}"),
+            n => format!("Checking {first} and {n} more"),
+        })
     }
 
     pub fn finish(&mut self, report: Report) -> Option<String> {

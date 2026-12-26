@@ -2381,7 +2381,9 @@ fn save_uses_transitive_buffers_and_discards_superseded_results() {
     ws.open(uri.clone(), Document::open(source, 1));
     let new = "import main\ndef updated(): view";
     ws.open(api.clone(), Document::open(new, 2));
-    let first = ws.save(&uri).unwrap();
+    assert_eq!(ws.progress(), None);
+    let first = ws.save(&uri).job().unwrap();
+    assert_eq!(ws.progress().as_deref(), Some("Checking main.vy"));
     let input = first.input();
     let sources = input["sources"].as_object().unwrap();
     assert_eq!(sources.len(), 3);
@@ -2390,11 +2392,12 @@ fn save_uses_transitive_buffers_and_discards_superseded_results() {
     let selection = input["settings"]["outputSelection"].as_object().unwrap();
     assert_eq!(selection.len(), 1);
     assert_eq!(selection.values().next().unwrap(), &json!(["abi"]));
-    let job = ws.save(&uri).unwrap();
+    let job = ws.save(&uri).job().unwrap();
     assert!(first.cancelled.load(std::sync::atomic::Ordering::Relaxed));
     let result = |job: compiler::Job| compiler::Report {
         uri: job.uri,
         cancelled: job.cancelled,
+        error: None,
         diagnostics: vec![lsp_types::Diagnostic {
             range: Range::new(pos(1, 4), pos(1, 10)),
             message: "bad type".into(),
@@ -2405,16 +2408,17 @@ fn save_uses_transitive_buffers_and_discards_superseded_results() {
     assert!(ws.finish(result(first)).is_none());
     assert!(ws.checking(&uri));
     assert!(ws.finish(result(job)).is_some());
+    assert_eq!(ws.progress(), None);
     assert_eq!(ws.diagnostics(&uri).unwrap().1.len(), 2);
     assert!(ws.invalidate(&api).contains(&uri));
     let native = ws.diagnostics(&uri).unwrap().1;
     assert_eq!(native.len(), 1);
     assert_eq!(native[0].source.as_deref(), Some("snekplate"));
-    let stale = ws.save(&uri).unwrap();
+    let stale = ws.save(&uri).job().unwrap();
     ws.close(&uri);
     ws.invalidate(&uri);
     ws.open(uri.clone(), Document::open(source, 1));
-    let _next = ws.save(&uri).unwrap();
+    let _next = ws.save(&uri).job().unwrap();
     assert!(ws.finish(result(stale)).is_none());
 }
 
@@ -2425,22 +2429,35 @@ fn compiler_is_optional_and_only_checks_open_project_contracts() {
     let interface = dir.uri("main.vyi");
     let library = dir.write(&format!("{SITE}/lib.vy"), "x: uint256");
     dir.write("compiler", "");
-    for options in [
-        json!({"compilerPath":"compiler", "checkOnSave":false}),
-        json!({}),
-        json!({"compilerPath":"missing"}),
+    for (options, missing) in [
+        (
+            json!({"compilerPath":"compiler", "checkOnSave":false}),
+            None,
+        ),
+        (json!({}), Some("No Vyper compiler was found")),
+        (
+            json!({"compilerPath":"missing"}),
+            Some("compiler at missing was not found"),
+        ),
     ] {
         let mut ws = workspace(&json!({"rootUri":dir.uri(""),"initializationOptions":options}));
         ws.open(main.clone(), Document::open("x: uint7", 1));
-        assert!(ws.save(&main).is_none());
+        match (ws.save(&main), missing) {
+            (Check::Skip, None) => {}
+            (Check::Missing(message), Some(expected)) => {
+                assert!(message.contains(expected), "{message}")
+            }
+            _ => panic!("unexpected outcome for {missing:?}"),
+        }
+        assert_eq!(ws.progress(), None);
         assert_eq!(ws.diagnostics(&main).unwrap().1.len(), 1);
     }
     let mut ws = workspace(
         &json!({"rootUri":dir.uri(""),"initializationOptions":{"compilerPath":"compiler"}}),
     );
-    assert!(ws.save(&main).is_none());
+    assert!(ws.save(&main).job().is_none());
     for uri in [&interface, &library, "untitled:contract"] {
         ws.open(uri.to_owned(), Document::open("", 1));
-        assert!(ws.save(uri).is_none());
+        assert!(ws.save(uri).job().is_none());
     }
 }

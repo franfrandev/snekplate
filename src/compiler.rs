@@ -27,6 +27,8 @@ pub struct Job {
 pub struct Report {
     pub uri: String,
     pub diagnostics: Vec<Diagnostic>,
+    /// Why the compiler produced no usable output.
+    pub error: Option<String>,
     pub cancelled: Arc<AtomicBool>,
 }
 
@@ -38,14 +40,18 @@ pub fn worker() -> (Sender<Job>, Receiver<Report>, thread::JoinHandle<()>) {
             if job.cancelled.load(Ordering::Relaxed) {
                 continue;
             }
-            let diagnostics = job.run().unwrap_or_else(|e| {
-                eprintln!("Vyper check failed for {}: {e}", job.uri);
-                vec![]
-            });
+            let (diagnostics, error) = match job.run() {
+                Ok(diagnostics) => (diagnostics, None),
+                Err(e) => {
+                    eprintln!("Vyper check failed for {}: {e}", job.uri);
+                    (vec![], Some(e.to_string()))
+                }
+            };
             if send
                 .send(Report {
                     uri: job.uri,
                     diagnostics,
+                    error,
                     cancelled: job.cancelled,
                 })
                 .is_err()
@@ -114,7 +120,11 @@ impl Job {
             io::Result::Ok(output)
         });
         let start = Instant::now();
-        while child.try_wait()?.is_none() || !writer.is_finished() || !reader.is_finished() {
+        let mut status = None;
+        while {
+            status = status.or(child.try_wait()?);
+            status.is_none() || !writer.is_finished() || !reader.is_finished()
+        } {
             if self.cancelled.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(30) {
                 let _ = child.kill();
                 child.wait()?;
@@ -125,14 +135,19 @@ impl Job {
             }
             thread::sleep(Duration::from_millis(20));
         }
-        writer
-            .join()
-            .map_err(|_| io::Error::other("compiler stdin failed"))??;
+        // A compiler that exits without reading its input breaks the pipe.
+        // Its status explains more, so the write error alone is not reported.
+        let _ = writer.join();
         let output = reader
             .join()
             .map_err(|_| io::Error::other("compiler stdout failed"))??;
         // Vyper returns JSON diagnostics even when its exit code is zero.
-        let result: Value = serde_json::from_slice(&output)?;
+        let result: Value = serde_json::from_slice(&output).map_err(|_| {
+            let status = status.map_or("an unknown status".into(), |s| s.to_string());
+            io::Error::other(format!(
+                "the compiler stopped with {status} and no JSON output"
+            ))
+        })?;
         Ok(diagnostics(
             &result,
             &self.target,
