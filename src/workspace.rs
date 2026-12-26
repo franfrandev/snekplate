@@ -4,6 +4,7 @@ use crate::analysis::{Access, Document, Import, Modules, Role, Site};
 use crate::builtins;
 use crate::libraries::{Environment, Libraries};
 use crate::syntax::{self, Kind};
+pub use checks::Check;
 use lsp_types::{CompletionItem, FormattingOptions, Hover, MarkupKind, Position, Range, TextEdit};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -11,6 +12,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use url::Url;
+
+/// The file name a person would recognize, for messages.
+pub fn name(uri: &str) -> String {
+    path(uri)
+        .and_then(|p| Some(p.file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| uri.to_owned())
+}
 
 fn path(uri: &str) -> Option<PathBuf> {
     let url = Url::parse(uri).ok()?;

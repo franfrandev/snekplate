@@ -4,6 +4,7 @@ mod compiler;
 mod formatting;
 mod hover;
 mod libraries;
+mod progress;
 mod syntax;
 mod workspace;
 use analysis::{Access, Document, LEGEND};
@@ -14,7 +15,7 @@ use lsp_types::{
 };
 
 use serde_json::{Value, json};
-use workspace::Workspace;
+use workspace::{Check, Workspace};
 
 /// Only accepted updates invalidate diagnostics. A body-only edit does not
 /// change which members are visible to other documents.
@@ -211,7 +212,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (submit, results, worker) = compiler::worker();
     let mut pending = Vec::<Request>::new();
+    let mut progress = progress::Progress::new(&init);
+    // Each warning is shown once, so a broken setup does not repeat on every save.
+    let mut warned = std::collections::HashSet::new();
+    let mut warn = |conn: &Connection, message: String| -> Result<(), Box<dyn std::error::Error>> {
+        if warned.insert(message.clone()) {
+            conn.sender.send(Message::Notification(Notification::new(
+                "window/showMessage".into(),
+                json!({"type": 2, "message": message}),
+            )))?;
+        }
+        Ok(())
+    };
     loop {
+        if let Some(m) = progress.show(docs.progress()) {
+            conn.sender.send(m)?;
+        }
         let event = crossbeam_channel::select! {
             recv(results) -> report => Event::Compiler(report?),
             recv(conn.receiver) -> msg => match msg {
@@ -220,10 +236,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         let (files, needs_refresh) = match event {
-            Event::Compiler(report) => {
+            Event::Compiler(mut report) => {
+                let error = report.error.take();
                 let Some(uri) = docs.finish(report) else {
                     continue;
                 };
+                if let Some(e) = error {
+                    let name = workspace::name(&uri);
+                    warn(&conn, format!("Vyper could not check {name}: {e}"))?;
+                }
                 (std::collections::BTreeSet::from([uri]), true)
             }
             Event::Client(Message::Request(r)) => {
@@ -249,9 +270,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(uri) = n.params["textDocument"]["uri"].as_str() else {
                     continue;
                 };
-                if let Some(job) = docs.save(uri) {
-                    submit.send(job)?;
-                    continue;
+                match docs.save(uri) {
+                    Check::Run(job) => {
+                        submit.send(job)?;
+                        continue;
+                    }
+                    Check::Missing(message) => warn(&conn, message)?,
+                    Check::Skip => {}
                 }
                 // The executable may have disappeared since the last save.
                 if !docs.clear_check(uri) {
@@ -279,7 +304,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 files.insert(uri);
                 (files, needs_refresh)
             }
-            Event::Client(Message::Response(_)) => continue,
+            Event::Client(Message::Response(r)) => {
+                progress.response(&r);
+                continue;
+            }
         };
         if pull {
             if refresh && needs_refresh {

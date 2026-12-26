@@ -60,6 +60,8 @@ Saving an open `.vy` file also runs `vyper --standard-json` in the background wh
 
 Compiler diagnostics are labeled `vyper`. Editing the contract or one of its inputs clears outdated compiler results. Native `snekplate` diagnostics continue as you type, even if the compiler is missing or times out. Save the contract again to refresh its compiler diagnostics.
 
+While the compiler runs, editors that support LSP work-done progress show a "Vyper: Checking token.vy" indicator. IntelliJ shows it as a background task. The indicator ends when the compiler's diagnostics appear. If no compiler is found, or one fails or runs longer than 30 seconds, Snekplate warns you once per session instead of silently showing only its own checks.
+
 Snekplate looks for Vyper in the editor's active `VIRTUAL_ENV`, then on `PATH`. To select a specific compiler in a trusted project, pass an absolute path or a path relative to the first workspace folder in the LSP client's initialization options.
 
 ```json
