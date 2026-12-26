@@ -2461,3 +2461,79 @@ fn compiler_is_optional_and_only_checks_open_project_contracts() {
         assert!(ws.save(uri).job().is_none());
     }
 }
+
+#[test]
+fn vyper_exception_list_keeps_each_occurrence_and_its_own_location() {
+    let source = "    tkn.max_approve()\n    tkn.max_approve()";
+    let lines = syntax::parse(source);
+    let path = std::path::Path::new("callback.vy");
+    let report = r#"Compilation failed with the following errors:
+
+UndeclaredDefinition: 'tkn' has not been declared.
+
+  contract "callback.vy:2", function "callback_liquidate", line 2:4
+       1     tkn.max_approve()
+  ---> 2     tkn.max_approve()
+  ----------^
+
+
+UndeclaredDefinition: 'tkn' has not been declared.
+
+  contract "callback.vy:1", function "callback_repay", line 1:4
+  ---> 1     tkn.max_approve()
+  ----------^
+       2     tkn.max_approve()
+"#;
+    let flat = report.split_whitespace().collect::<Vec<_>>().join(" ");
+    for text in [report, &flat] {
+        let issue = json!({
+            "type":"VyperException", "severity":"error", "message":text,
+            "sourceLocation":{"file":"callback.vy","lineno":1,"col_offset":0}
+        });
+        let mut items = compiler::diagnostics(&json!({"errors":[issue,issue]}), path, &lines);
+        items.sort_by_key(|d| d.range.start);
+        assert_eq!(items.len(), 2);
+        for (row, item) in items.iter().enumerate() {
+            assert_eq!(
+                item.range,
+                Range::new(pos(row as u32, 4), pos(row as u32, 7))
+            );
+            assert_eq!(item.message, "'tkn' has not been declared.");
+            assert_eq!(
+                item.code,
+                Some(lsp_types::NumberOrString::String(
+                    "UndeclaredDefinition".into()
+                ))
+            );
+        }
+    }
+}
+
+#[test]
+fn grouped_vyper_errors_do_not_confuse_context_lines_with_exceptions() {
+    let formatted = r#"Compilation failed with the following errors:
+
+TypeMismatch: Expected address
+
+  contract "a.vy:1", line 1:0
+  ---> 1   AnswerType: uint256 = 42
+
+InvalidReference: Wrong declaration
+
+  contract "lib.vy:2", line 2:0
+"#;
+    let output = json!({"errors":[{
+        "type":"VyperException","message":"Compilation failed","formattedMessage":formatted,
+        "sourceLocation":{"file":"a.vy"}
+    }]});
+    let items = compiler::diagnostics(
+        &output,
+        std::path::Path::new("a.vy"),
+        &syntax::parse("AnswerType: uint256 = 42\nother"),
+    );
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].range, Range::new(pos(0, 0), pos(0, 10)));
+    assert_eq!(items[0].message, "Expected address");
+    assert_eq!(items[1].message, "lib.vy: Wrong declaration");
+    assert_eq!(items[1].range, Range::default());
+}

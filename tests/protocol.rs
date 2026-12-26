@@ -638,7 +638,7 @@ fn compiler_diagnostics_on_save() {
 test "$1" = "--standard-json" || exit 1
 case "$(cat)" in
   *slow*) exec sleep 15 ;;
-  *broken*) echo '{"errors":[{"severity":"error","type":"TypeMismatch","message":"Expected address","sourceLocation":{"lineno":1,"col_offset":0}}]}' ;;
+  *broken*) printf '%s\n' '{"errors":[{"severity":"error","type":"VyperException","message":"Compilation failed with the following errors:\n\nTypeMismatch: Expected address\n\n  contract \"main.vy:2\", line 2:0\n\nUndeclaredDefinition: Unknown name\n\n  contract \"main.vy:1\", line 1:0"}]}' ;;
   *) echo '{"contracts":{}}' ;;
 esac
 "#).unwrap();
@@ -690,12 +690,12 @@ esac
         send(
             0,
             "textDocument/didOpen",
-            json!({"textDocument":{"uri":uri,"languageId":"vyper","text":"broken: uint7","version":1}}),
+            json!({"textDocument":{"uri":uri,"languageId":"vyper","text":"broken: uint7\nother: uint256","version":1}}),
         );
 
         for (i, (version, text, count)) in [
             (1, None, 1),
-            (1, None, 2),
+            (1, None, 3),
             (2, Some("fixed: uint256"), 0),
             (2, None, 0),
             (3, Some("slow: uint256"), 0),
@@ -743,10 +743,14 @@ esac
                 n.params["diagnostics"].clone()
             };
             assert_eq!(issues.as_array().unwrap().len(), count, "{issues}");
-            if count == 2 {
+            if count == 3 {
                 assert_eq!(issues[0]["source"], "vyper");
-                assert_eq!(issues[0]["code"], "TypeMismatch");
+                assert_eq!(issues[0]["code"], "UndeclaredDefinition");
+                assert_eq!(issues[0]["range"]["start"]["line"], 0);
                 assert_eq!(issues[1]["source"], "snekplate");
+                assert_eq!(issues[2]["code"], "TypeMismatch");
+                assert_eq!(issues[2]["message"], "Expected address");
+                assert_eq!(issues[2]["range"]["start"]["line"], 1);
             } else if count == 1 {
                 assert_eq!(issues[0]["source"], "snekplate");
             }
