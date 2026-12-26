@@ -2,6 +2,7 @@
 mod checks;
 use crate::analysis::{Access, Document, Import, Modules, Role, Site};
 use crate::builtins;
+use crate::formatting;
 use crate::libraries::{Environment, Libraries};
 use crate::syntax::{self, Kind};
 pub use checks::Check;
@@ -145,12 +146,20 @@ impl Workspace {
         self.open.get_mut(uri)
     }
 
-    pub fn format(&self, uri: &str, options: &FormattingOptions) -> Option<Vec<TextEdit>> {
-        let doc = self.open.get(uri)?;
-        if path(uri).is_some_and(|p| self.external(&p)) {
-            return Some(vec![]);
-        }
-        Some(crate::formatting::format(doc.lines(), options))
+    pub fn format(
+        &self,
+        uri: &str,
+        options: FormattingOptions,
+    ) -> Result<Option<Vec<TextEdit>>, String> {
+        let Some(doc) = self.open.get(uri) else {
+            return Ok(None);
+        };
+        let (options, rules) = match path(uri) {
+            Some(file) if self.external(&file) => return Ok(Some(vec![])),
+            Some(file) => formatting::config::resolve(&file, &self.roots, options)?,
+            None => (options, formatting::Rules::default()),
+        };
+        Ok(Some(formatting::format(doc.lines(), &options, rules)))
     }
 
     pub fn close(&mut self, uri: &str) {

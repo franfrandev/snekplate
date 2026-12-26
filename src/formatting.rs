@@ -1,6 +1,12 @@
 //! A whitespace-only formatter. Use lexical tokens verbatim and infer block depth
 //! from the existing indentation so formatting never invents or removes a suite.
+mod alignment;
+pub(crate) mod config;
+mod directives;
+mod spacing;
+
 use crate::syntax::{Kind, Line, Lines, Token};
+pub(crate) use config::Rules;
 use lsp_types::{FormattingOptions, Position, Range, TextEdit};
 
 fn operand(t: &Token) -> bool {
@@ -44,12 +50,19 @@ fn exponent(tokens: &[Token], i: usize) -> bool {
             .is_some_and(|next| next.kind == Kind::Number && tokens[i].end == next.col)
 }
 
-fn gap(tokens: &[Token], i: usize, brackets: &[char], signature: bool) -> &'static str {
+fn gap(tokens: &[Token], i: usize, layout: &Layout) -> &'static str {
+    let brackets = &layout.brackets;
     let prev = &tokens[i - 1];
     let next = &tokens[i];
     let (a, b) = (prev.text.as_str(), next.text.as_str());
     if next.kind == Kind::Comment {
         return "  ";
+    }
+    if layout.rules.compact_power
+        && (b == "**" && operand(prev)
+            || a == "**" && (operand(next) || matches!(b, "(" | "+" | "-" | "~")))
+    {
+        return "";
     }
     if matches!(a, "(" | "[" | "{" | "@") || matches!(b, ")" | "]" | "}" | "," | ":") {
         return "";
@@ -81,7 +94,7 @@ fn gap(tokens: &[Token], i: usize, brackets: &[char], signature: bool) -> &'stat
     // Named arguments use x=1, annotated default parameters use x: T = 1.
     if (a == "=" || b == "=")
         && brackets.last() == Some(&')')
-        && !(signature && brackets.len() == 1)
+        && !(layout.signature && brackets.len() == 1)
     {
         return "";
     }
@@ -90,6 +103,7 @@ fn gap(tokens: &[Token], i: usize, brackets: &[char], signature: bool) -> &'stat
 
 #[derive(Default)]
 struct Layout {
+    rules: Rules,
     indents: Vec<usize>,
     brackets: Vec<char>,
     signature: bool,
@@ -141,6 +155,9 @@ impl Layout {
                 .take_while(|t| matches!(t.text.as_str(), ")" | "]" | "}"))
                 .count();
             depth += self.brackets.len().saturating_sub(closing) + usize::from(self.backslash);
+            if self.signature && self.rules.indent_multiline_signatures {
+                depth += 1;
+            }
         }
         // Avoid expanding a run of unmatched brackets into arbitrarily large edits.
         if depth > 256 {
@@ -149,7 +166,7 @@ impl Layout {
         let mut text = unit.repeat(depth);
         for (i, t) in tokens.iter().enumerate() {
             if i > 0 {
-                text.push_str(gap(tokens, i, &self.brackets, self.signature));
+                text.push_str(gap(tokens, i, self));
             }
             text.push_str(&t.text);
             if t.kind == Kind::Punct {
@@ -170,6 +187,15 @@ impl Layout {
             return Some(raw.to_owned());
         }
         if tokens.last()?.kind == Kind::Comment {
+            if let Some(space) = self.rules.space_after_pragma_hash
+                && first.kind == Kind::Comment
+                && first.col == 0
+                && let Some(directive) = text.strip_prefix('#')
+                && directive.split_whitespace().next() == Some("pragma")
+            {
+                let offset = text.len() - directive.trim_start_matches([' ', '\t']).len();
+                text.replace_range(1..offset, if space { " " } else { "" });
+            }
             if trim {
                 text.truncate(text.trim_end_matches([' ', '\t']).len());
             }
@@ -181,17 +207,45 @@ impl Layout {
 }
 
 /// Return per-line edits. The last edit also covers any final newline changes.
-pub fn format(lines: &Lines, options: &FormattingOptions) -> Vec<TextEdit> {
+pub fn format(lines: &Lines, options: &FormattingOptions, rules: Rules) -> Vec<TextEdit> {
     let unit = if options.insert_spaces {
         " ".repeat(options.tab_size.clamp(1, 16) as usize)
     } else {
         "\t".into()
     };
     let mut layout = Layout {
+        rules,
         indents: vec![0],
         ..Layout::default()
     };
     let trim = options.trim_trailing_whitespace.unwrap_or(true);
+    let mut statement_ends = Vec::with_capacity(lines.len());
+    let mut formatted = Vec::with_capacity(lines.len());
+    for line in lines {
+        let Some(text) = layout.line(line, &unit, trim) else {
+            return vec![];
+        };
+        formatted.push(text);
+        statement_ends
+            .push(layout.brackets.is_empty() && !layout.backslash && !line.ends_in_triple_string());
+    }
+    if statement_ends.last() != Some(&true) {
+        return vec![];
+    }
+    let skipped = directives::preserve(lines, &mut formatted, &statement_ends);
+    alignment::align(lines, &mut formatted, &skipped, &statement_ends, &rules);
+    let newline = if lines[0].raw.ends_with('\r') {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut gaps = rules
+        .top_level_blank_lines
+        .map(|count| spacing::gaps(lines, &statement_ends, &skipped, count.into()))
+        .unwrap_or_default()
+        .into_iter()
+        .peekable();
+    let separator = newline.repeat(rules.top_level_blank_lines.unwrap_or_default().into());
     let mut edits = Vec::new();
     let mut last = lines.len() - 1;
     if options.trim_final_newlines == Some(true) {
@@ -205,41 +259,40 @@ pub fn format(lines: &Lines, options: &FormattingOptions) -> Vec<TextEdit> {
             lines[n].raw.trim_end_matches('\r').encode_utf16().count() as u32,
         )
     };
-    for (n, line) in lines[..=last].iter().enumerate() {
-        let Some(mut text) = layout.line(line, &unit, trim) else {
-            return vec![];
-        };
-        let mut original = line.raw.trim_end_matches('\r').to_owned();
+    for (n, mut text) in formatted.into_iter().take(last + 1).enumerate() {
+        // Merge a changed gap with its following line so edits never overlap.
+        let mut start = n;
+        if let Some(gap) = gaps.peek().filter(|gap| gap.start <= n) {
+            if n < gap.end {
+                continue;
+            }
+            start = gap.start;
+            text.insert_str(0, &separator);
+            gaps.next();
+        }
+        let mut original = lines[n].raw.trim_end_matches('\r');
+        let tail;
         let mut to = n;
         if n == last {
             to = lines.len() - 1;
             if last < to {
-                original = lines[n..]
+                tail = lines[n..]
                     .iter()
                     .map(|l| l.raw.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
+                original = &tail;
             }
             if n < to || options.insert_final_newline == Some(true) && !text.is_empty() {
-                text.push_str(if lines.first().unwrap().raw.ends_with('\r') {
-                    "\r\n"
-                } else {
-                    "\n"
-                });
+                text.push_str(newline);
             }
         }
-        if original != text {
+        if start != n || original != text {
             edits.push(TextEdit::new(
-                Range::new(Position::new(n as u32, 0), end(to)),
+                Range::new(Position::new(start as u32, 0), end(to)),
                 text,
             ));
         }
-    }
-    if !layout.brackets.is_empty()
-        || layout.backslash
-        || lines.last().unwrap().ends_in_triple_string()
-    {
-        return vec![];
     }
     edits
 }

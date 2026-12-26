@@ -32,7 +32,64 @@ For example, in [scoreboard.vy](examples/multi_file/scoreboard.vy), try `bank.cr
 
 ## Formatting
 
-Use **Format Document** to normalize indentation and spacing in `.vy` and `.vyi` files. Snekplate follows your editor’s indentation and newline options, preserves string contents and comments, and leaves line wrapping and blank lines in your control. It skips installed libraries and returns no edits for unfinished strings, unmatched brackets, or inconsistent dedents.
+Use **Format Document** to normalize indentation and spacing in `.vy` and `.vyi` files. Snekplate follows your editor’s indentation and newline options, preserves string contents and comments, and leaves line wrapping and, by default, blank lines in your control. It skips installed libraries and returns no edits for unfinished strings, unmatched brackets, or inconsistent dedents.
+
+### Skip a statement
+
+Put `# fmt: skip-next-line` or `# fmt: skip` on its own line before a statement. Blank lines and comments in between are fine. You can also put `# fmt: skip` at the end of the statement.
+
+```vyper
+# fmt: skip-next-line
+LIMITS: constant(uint256[3]) = [1,    10,    100]
+FEE:    constant(uint256) = 5  # fmt: skip
+```
+
+The directive preserves spacing throughout a multiline statement. The first line still follows the surrounding block’s indentation so changing indent width keeps the code in the same block.
+
+### Project settings
+
+Create a `snekplate.toml` in your project to share settings. This example uses four spaces by default, two for interfaces, and a named profile for selected contracts.
+
+```toml
+[format]
+use_tabs = false
+indent_width = 4
+
+[format.profiles.curve]
+align_declarations = true
+
+[[format.overrides]]
+files = ["**/*.vyi"]
+indent_width = 2
+
+[[format.overrides]]
+files = ["contracts/Vault.vy", "testing/**/*.vy"]
+profile = "curve"
+```
+
+These style rules are off unless you set them:
+
+| Setting | Effect |
+| --- | --- |
+| `align_declarations = true` | Align the types of consecutive top-level variables, constants, and immutables |
+| `align_assignments = true` | Align `=` in consecutive assignments of the same kind |
+| `align_inline_comments = true` | Align comments at the end of consecutive lines |
+| `compact_power = true` | Write `10**18` instead of `10 ** 18` |
+| `indent_multiline_signatures = true` | Indent wrapped function parameters one extra level |
+| `space_after_pragma_hash = true` or `false` | Write `# pragma` or `#pragma` |
+| `top_level_blank_lines = 0` to `3` | Set the number of blank lines before top-level functions, events, structs, interfaces, flags, and enums |
+
+Blank lines, standalone comments, and skipped statements separate alignment groups. For example, `align_declarations` produces:
+
+```vyper
+ACTION_DEPOSIT:  constant(uint256) = 0
+ACTION_MINT:     constant(uint256) = 1
+ACTION_WITHDRAW: constant(uint256) = 2
+```
+
+Snekplate reads the nearest `snekplate.toml` on each format request, searching up to the closest workspace root. Outside a workspace it checks only the file’s directory. Invalid settings produce a formatting error with the config path.
+
+Unspecified settings inherit the editor’s preferences. `indent_width` accepts 1–16 spaces and `use_tabs = true` selects tabs. Patterns are case-sensitive and relative to the config directory. Use `*` within a path component and `**/` for zero or more directories. Matching overrides apply in order, with inline settings taking precedence over the named profile in each override.
 
 ## Navigating modules
 
@@ -108,7 +165,7 @@ Then point your editor's LSP client at the `snekplate` executable. Run `snekplat
 
 ### IntelliJ rename troubleshooting
 
-If the rename field contains `<pre><code>` or a whole declaration, cancel the dialog. IntelliJ can fall back to its generic rename dialog when the running server lacks rename support. Rename needs Snekplate 0.1.1 or later; 0.1.0 doesn't support it.
+If the rename field contains `<pre><code>` or a whole declaration, cancel the dialog. IntelliJ can fall back to its generic rename dialog when the running server lacks rename support. Rename needs Snekplate 0.1.0-alpha.2 or later; 0.1.0-alpha.1 doesn't support it.
 
 1. Check the Snekplate executable in **Settings → Vyper (Snekplate)** or, for a manually configured server, in LSP4IJ. For a local build, use the absolute path to `target/release/snekplate` (`snekplate.exe` on Windows).
 2. Restart Snekplate in the **Language Servers** tool window after changing the path or rebuilding. The IDE checks the server's capabilities at startup.

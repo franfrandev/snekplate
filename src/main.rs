@@ -99,9 +99,10 @@ fn query(
         ));
     }
     let uri = p["textDocument"]["uri"].as_str().ok_or_else(invalid)?;
+    let failed = |message| (ErrorCode::RequestFailed, message);
     if method == "textDocument/formatting" {
         let options = serde_json::from_value(p["options"].clone()).map_err(|_| invalid())?;
-        return Ok(json!(docs.format(uri, &options)));
+        return Ok(json!(docs.format(uri, options).map_err(failed)?));
     }
     if method == "textDocument/diagnostic" {
         return Ok(docs.diagnostics(uri).map_or(
@@ -116,7 +117,6 @@ fn query(
         return Ok(json!({"data":doc.tokens()}));
     }
     let pos: Position = serde_json::from_value(p["position"].clone()).map_err(|_| invalid())?;
-    let failed = |message| (ErrorCode::RequestFailed, message);
     Ok(match method {
         "textDocument/completion" => {
             let arguments_only =
@@ -202,7 +202,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "interFileDependencies": true, "workspaceDiagnostics": false
         });
     }
-    conn.initialize_finish(id, json!({ "capabilities": capabilities }))?;
+    conn.initialize_finish(
+        id,
+        json!({
+            "capabilities": capabilities,
+            "serverInfo": {"name": env!("CARGO_PKG_NAME"), "version": env!("CARGO_PKG_VERSION")}
+        }),
+    )?;
     let format = hover_format(&init);
     let mut docs = Workspace::new(&init);
     let mut refresh_id = 0;
