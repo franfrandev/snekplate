@@ -108,7 +108,7 @@ Then point your editor's LSP client at the `snekplate` executable. Run `snekplat
 
 ### IntelliJ rename troubleshooting
 
-If the rename field contains `<pre><code>` or a whole declaration, cancel the dialog. IntelliJ can fall back to its generic rename dialog when the running server lacks rename support. Rename needs Snekplate 0.1.1 or later; 0.1.0 doesn't support it.
+If the rename field contains `<pre><code>` or a whole declaration, cancel the dialog. IntelliJ can fall back to its generic rename dialog when the running server lacks rename support. Rename needs Snekplate 0.1.0-alpha.2 or later; 0.1.0-alpha.1 doesn't support it.
 
 1. Check the Snekplate executable in **Settings → Vyper (Snekplate)** or, for a manually configured server, in LSP4IJ. For a local build, use the absolute path to `target/release/snekplate` (`snekplate.exe` on Windows).
 2. Restart Snekplate in the **Language Servers** tool window after changing the path or rebuilding. The IDE checks the server's capabilities at startup.
