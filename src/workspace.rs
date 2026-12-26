@@ -226,8 +226,8 @@ impl Workspace {
         None
     }
 
-    pub fn complete(&self, uri: &str, pos: Position) -> Vec<CompletionItem> {
-        self.document(uri).complete(pos, |dots, parts| {
+    pub fn complete(&self, uri: &str, pos: Position, arguments_only: bool) -> Vec<CompletionItem> {
+        let imports = |dots: usize, parts: &[&str]| {
             let Some(source) = path(uri) else {
                 return vec![];
             };
@@ -290,7 +290,9 @@ impl Workspace {
                 }
             }
             candidates.into_iter().collect()
-        })
+        };
+        self.document(uri)
+            .complete(pos, arguments_only, |target| self.document(target), imports)
     }
 
     // Only borrow the target's own declarations, never its imports. Cycles need no recursion.

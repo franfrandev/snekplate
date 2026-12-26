@@ -1446,6 +1446,114 @@ fn completion_handles_decorators_types_keywords_and_builtins() {
 }
 
 #[test]
+fn completion_offers_unused_event_fields_in_declaration_order() {
+    let source = "event Transfer:\n    sender: indexed(address)\n    receiver: indexed(address)\n    value: uint256\ndef f(receiver: address):\n    log Transfer(";
+    let args = |suffix: &str| labels(&format!("{source}{suffix}"));
+    assert_eq!(args("$"), ["sender", "receiver", "value"]);
+    assert_eq!(args("sender=msg.sender, $)"), ["receiver", "value"]);
+    assert_eq!(args("sender=msg.sender, $, value=0)"), ["receiver"]);
+    assert!(args("sender=msg.sender, receiver=receiver, value=1, $").is_empty());
+    assert_eq!(args("sender=msg.s$)"), ["sender"]);
+    assert_eq!(args("receiver=rece$)"), ["receiver"]);
+    assert_eq!(
+        args("\n        sender=empty(address),  # value=1\n        $\n    )"),
+        ["receiver", "value"]
+    );
+    assert_eq!(args("sender=msg.sender,\n        re$"), ["receiver"]);
+    assert!(args("sender=msg.sender, # $").is_empty());
+    assert!(args("sender=\"$\")").is_empty());
+}
+
+#[test]
+fn keyword_completion_edits_only_the_name_and_inserts_one_equals() {
+    let src =
+        "event E:\n    note: String[32]\n    amount: uint256\ndef f():\n    log E(note=\"🐍, )\", ";
+    let col = src.lines().last().unwrap().encode_utf16().count() as u32;
+    for (suffix, insert) in [("am$unt)", "amount="), ("am$unt = 5)", "amount")] {
+        let items = complete_in(
+            &mut Workspace::default(),
+            "untitled:test",
+            &format!("{src}{suffix}"),
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["label"], "amount");
+        assert_eq!(items[0]["detail"], "uint256");
+        assert_eq!(
+            items[0]["textEdit"],
+            json!({"range":Range::new(pos(4,col),pos(4,col+5)),"newText":insert})
+        );
+    }
+}
+
+#[test]
+fn keyword_completion_distinguishes_nested_calls_and_containers() {
+    let src = "struct Pair:\n    value: uint256\n    other: uint256\nevent E:\n    pair: Pair\n    value: uint256\ndef f():\n    log E(";
+    let args = |suffix: &str| labels(&format!("{src}{suffix}"));
+    assert_eq!(args("pair=Pair(value=max(1, 2), $), value=3)"), ["other"]);
+    assert_eq!(args("pair=Pair(value=[1, 2][0], other=3), $)"), ["value"]);
+    assert_eq!(args("pair=Pair(value=1, other=2), va$)"), ["value"]);
+    assert_eq!(
+        args("pair=Pair(value=max(1, msg.s$), other=0), value=1)"),
+        ["sender"]
+    );
+    assert_eq!(args("pair=Pair(value=max(1, block.time$"), ["timestamp"]);
+}
+
+#[test]
+fn event_keywords_follow_the_imported_declaration_and_unsaved_edits() {
+    let mut ws = Workspace::default();
+    let main = project_uri("kwargs/main.vy");
+    let lib = project_uri("kwargs/IERC20.vyi");
+    let source = "from . import IERC20 as token\nevent Transfer:\n    local: bool\ndef f():\n    log token.Transfer(sender=msg.sender, $";
+    ws.open(
+        lib.clone(),
+        Document::open(
+            "event Transfer:\n    sender: indexed(address)\n    value: uint256",
+            1,
+        ),
+    );
+    let items = complete_in(&mut ws, &main, source);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["textEdit"]["newText"], "value=");
+    ws.buffer(&lib)
+        .unwrap()
+        .change(vec![change(pos(2, 4), pos(2, 9), "amount")], 2)
+        .unwrap();
+    let updated = request(&mut ws, &main, at(source, ", $"), "completion");
+    assert_eq!(updated[0]["textEdit"]["newText"], "amount=");
+}
+
+#[test]
+fn keyword_completion_only_suggests_named_call_options() {
+    assert_eq!(
+        labels("def f(payload: uint256):\n    abi_encode(payl$)"),
+        ["payload"]
+    );
+    assert_eq!(
+        labels("def f(limit: uint256):\n    for i: uint256 in range(lim$"),
+        ["limit"]
+    );
+    assert_eq!(
+        labels("def f():\n    raw_call(msg.sender, b\"\", gas=0, is_$)"),
+        ["is_delegate_call", "is_static_call"]
+    );
+    assert_eq!(
+        labels("def f():\n    for i: uint256 in range(n, bo$"),
+        ["bound"]
+    );
+    let src = "interface I:\n    def send(to: address) -> bool: payable\n    def read(): view\ndef f(t: I):\n    ";
+    assert_eq!(
+        labels(&format!("{src}extcall t.send(msg.sender, gas=5, $)")),
+        ["value", "skip_contract_check", "default_return_value"]
+    );
+    assert_eq!(
+        labels(&format!("{src}staticcall t.read($)")),
+        ["gas", "skip_contract_check"]
+    );
+    assert_eq!(labels(&format!("{src}extcall t.send(msg.s$)")), ["sender"]);
+}
+
+#[test]
 fn completion_replaces_only_the_identifier_in_utf16() {
     for marked in ["    f(\"🐍\", msg.se$nder)", "    f(\"🐍\", msg.$sender)"] {
         let items = complete_in(&mut Workspace::default(), "untitled:contract", marked);

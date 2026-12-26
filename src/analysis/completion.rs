@@ -1,4 +1,6 @@
 //! Complete the identifier under the cursor, including any suffix to its right.
+mod kwargs;
+
 use super::{Binding, Document, Globals, Item, Locals, Role, statements};
 use crate::builtins::{self, Builtin};
 use crate::syntax::{self, Kind, Line, Token};
@@ -291,9 +293,11 @@ impl Document {
         }
     }
 
-    pub fn complete(
-        &self,
+    pub fn complete<'a>(
+        &'a self,
         pos: Position,
+        arguments_only: bool,
+        module: impl FnOnce(&str) -> &'a Document,
         imports: impl FnOnce(usize, &[&str]) -> Vec<(String, bool)>,
     ) -> Vec<CompletionItem> {
         let Some((mut out, before)) = self
@@ -305,6 +309,16 @@ impl Document {
         };
         let first = before.first().map_or("", |t| t.text.as_str());
         let last = before.last().map_or("", |t| t.text.as_str());
+        if matches!(last, "(" | "," | "")
+            && let Some(items) = kwargs::complete(self, &out, module)
+        {
+            return items;
+        }
+        // A comma in a list or a parenthesis in a declaration should not
+        // automatically open the entire global completion menu.
+        if arguments_only {
+            return vec![];
+        }
         if matches!(first, "from" | "import") {
             out.import_path(before, imports);
         } else if last == "@" {
