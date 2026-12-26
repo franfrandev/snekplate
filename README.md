@@ -1,4 +1,4 @@
-# snekplate 0.1.0
+# snekplate 0.1.0-alpha.1
 
 A standalone, single-document Vyper navigation server written in Rust. This is a prototype. It runs over stdio and reads only text sent by the editor. It never invokes Python, Vyper, or a package installer.
 
@@ -31,7 +31,7 @@ Select `target/release/snekplate` (or `snekplate.exe`) in the editor.
 
 ## Releases
 
-Pushing a tag matching the package version (for example `v0.1.0`) runs [the release workflow](.github/workflows/release.yml). It tests and packages each target and publishes one release once all builds pass. Each `snekplate-vVERSION-TARGET.zip` contains the executable at its root, this README, examples, the optional editor scheme and third-party notices. The companion `.zip.sha256` covers the entire archive.
+Pushing a tag matching the package version (for example `v0.1.0-alpha.1`) runs [the release workflow](.github/workflows/release.yml). It tests and packages each target and publishes one release once all builds pass. Each `snekplate-vVERSION-TARGET.zip` contains the executable at its root, this README, examples, the optional editor scheme and third-party notices. The companion `.zip.sha256` covers the entire archive.
 
 | Platform | x86-64 | ARM64 |
 | --- | --- | --- |

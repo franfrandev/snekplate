@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "snekplate"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "lsp-server",
  "lsp-types",
