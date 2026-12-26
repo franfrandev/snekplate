@@ -60,6 +60,12 @@ fn check_navigation(capabilities: Value, format: &str) {
         response.result.unwrap_or(Value::Null)
     };
     let init = send(1, "initialize", json!({"capabilities":capabilities}));
+    assert_eq!(
+        init["serverInfo"],
+        json!({
+            "name":"snekplate", "version":env!("CARGO_PKG_VERSION")
+        })
+    );
     assert_eq!(init["capabilities"]["hoverProvider"], true);
     assert_eq!(init["capabilities"]["implementationProvider"], true);
     assert_eq!(
@@ -405,6 +411,84 @@ fn run_session(
     }
     assert!(child.wait().unwrap().success());
     messages
+}
+
+#[test]
+fn formatting_reports_bad_config_and_still_formats_other_buffers() {
+    let dir = std::env::temp_dir().join(format!("snekplate formatting {}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(dir.join("invalid")).unwrap();
+    std::fs::write(
+        dir.join("invalid/snekplate.toml"),
+        "[format]\nindent_width = 0",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("snekplate.toml"),
+        r#"
+[format.profiles.curve]
+align_declarations = true
+
+[[format.overrides]]
+files = ["**/*.vyi", "Vault.vy"]
+profile = "curve"
+"#,
+    )
+    .unwrap();
+    let messages = run_session(true, |send| {
+        for (id, name) in [
+            (2, "invalid/Vault.vy"),
+            (3, "Vault.vy"),
+            (5, "Other.vy"),
+            (6, "Token.vyi"),
+        ] {
+            let uri = url::Url::from_file_path(dir.join(name))
+                .unwrap()
+                .to_string();
+            send(
+                0,
+                "textDocument/didOpen",
+                json!({"textDocument":{
+                    "uri":uri,"languageId":"vyper","version":1,
+                    "text":"a:uint256\nowner: address\n# fmt: skip-next-line\nlong_name:   bool"
+                }}),
+            );
+            send(
+                id,
+                "textDocument/formatting",
+                json!({
+                    "textDocument":{"uri":uri}, "options":{"tabSize":4, "insertSpaces":true}
+                }),
+            );
+        }
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+    let response = |id: i32| {
+        messages
+            .iter()
+            .find_map(|m| match m {
+                Message::Response(r) if r.id == id.into() => Some(r),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let error = response(2).error.as_ref().unwrap();
+    assert_eq!(error.code, lsp_server::ErrorCode::RequestFailed as i32);
+    assert!(error.message.contains("snekplate.toml"));
+    assert!(error.message.contains("indent_width"));
+    for (id, text) in [
+        (3, "a:     uint256"),
+        (5, "a: uint256"),
+        (6, "a:     uint256"),
+    ] {
+        assert_eq!(
+            response(id).result.as_ref().unwrap(),
+            &json!([{
+                "range":{"start":{"line":0,"character":0},"end":{"line":0,"character":9}},
+                "newText":text
+            }])
+        );
+    }
 }
 
 #[test]

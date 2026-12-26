@@ -1822,9 +1822,31 @@ fn module_interface_usages_are_deduplicated_and_skip_private_members() {
 // ---------------------------------------------------------------------------
 
 fn check_format(source: &str, expected: &str, options: Value) {
+    check_format_style(source, expected, options, json!({}));
+}
+
+fn check_format_default(source: &str, expected: &str) {
+    check_format(source, expected, json!({"tabSize":4, "insertSpaces":true}));
+}
+
+fn check_format_aligned(source: &str, expected: &str) {
+    check_format_rules(source, expected, json!({"align_declarations":true}));
+}
+
+fn check_format_rules(source: &str, expected: &str, rules: Value) {
+    check_format_style(
+        source,
+        expected,
+        json!({"tabSize":4, "insertSpaces":true}),
+        rules,
+    );
+}
+
+fn check_format_style(source: &str, expected: &str, options: Value, rules: Value) {
+    let rules = formatting::config::for_test(rules);
     let opts = serde_json::from_value(options).unwrap();
     let mut lines = syntax::parse(source);
-    let edits = formatting::format(&lines, &opts);
+    let edits = formatting::format(&lines, &opts, rules);
     for edit in edits.iter().rev() {
         syntax::edit(&mut lines, edit.range, &edit.new_text).unwrap();
     }
@@ -1835,7 +1857,7 @@ fn check_format(source: &str, expected: &str, options: Value) {
         .join("\n");
     assert_eq!(text, expected);
     assert!(
-        formatting::format(&syntax::parse(&text), &opts).is_empty(),
+        formatting::format(&syntax::parse(&text), &opts, rules).is_empty(),
         "formatting twice should be a no-op"
     );
 }
@@ -1949,8 +1971,386 @@ fn formatting_does_not_guess_at_incomplete_or_ambiguous_code() {
 }
 
 #[test]
+fn formatting_aligns_top_level_types_within_each_declaration_group() {
+    check_format_aligned(
+        r#"ACTION_DEPOSIT :constant(uint256)=0
+ACTION_MINT:constant(uint256)=1
+ACTION_WITHDRAW:  constant(uint256) = 2
+ACTION_REDEEM:constant(uint256)=3
+ACTION_RECORD:constant(uint256)=4# no reentry
+
+x: public(uint256)
+owner:immutable(address)
+lock:transient(bool)
+# balances
+y:address
+bytes:uint256
+pair:(uint256,uint256)
+ledger: HashMap[address,uint256]
+implements: Token
+a:Token
+b:Token"#,
+        r#"ACTION_DEPOSIT:  constant(uint256) = 0
+ACTION_MINT:     constant(uint256) = 1
+ACTION_WITHDRAW: constant(uint256) = 2
+ACTION_REDEEM:   constant(uint256) = 3
+ACTION_RECORD:   constant(uint256) = 4  # no reentry
+
+x:     public(uint256)
+owner: immutable(address)
+lock:  transient(bool)
+# balances
+y:      address
+bytes:  uint256
+pair:   (uint256, uint256)
+ledger: HashMap[address, uint256]
+implements: Token
+a: Token
+b: Token"#,
+    );
+}
+
+#[test]
+fn formatting_alignment_excludes_continuations_literals_and_nested_bindings() {
+    check_format_aligned(
+        r#""""
+a:   uint256
+long_name: uint256
+"""
+x:uint256
+long_mapping:HashMap[
+address,uint256
+]
+event Payment:
+    to:address
+    amount:uint256
+def pay(
+to:address,
+amount:uint256,
+):
+    a:uint256=0
+    balance:uint256=1"#,
+        r#""""
+a:   uint256
+long_name: uint256
+"""
+x: uint256
+long_mapping: HashMap[
+    address, uint256
+]
+event Payment:
+    to: address
+    amount: uint256
+def pay(
+    to: address,
+    amount: uint256,
+):
+    a: uint256 = 0
+    balance: uint256 = 1"#,
+    );
+}
+
+#[test]
+fn formatting_skip_targets_one_statement_and_keeps_block_indentation_consistent() {
+    check_format_default(
+        "def f( ):\r\n  # fmt: skip-next-line\r\n\r\n  # rationale\r\n  x  =1  \r\n  y= 2\r\n",
+        "def f():\r\n    # fmt: skip-next-line\r\n\r\n    # rationale\r\n    x  =1  \r\n    y = 2\r\n",
+    );
+    check_format_default(
+        "a=1# fmt: skip  \nb=2\n# fmt: skip\nc=  3\nd=4\n# fmt: skip-next-line",
+        "a=1# fmt: skip  \nb = 2\n# fmt: skip\nc=  3\nd = 4\n# fmt: skip-next-line",
+    );
+}
+
+#[test]
+fn formatting_skip_protects_continuations_from_either_end() {
+    check_format_default(
+        r"def f():
+  # fmt: skip-next-line
+  x=  max(
+a,   b
+  )
+  y= [
+    a,b
+  ] # fmt: skip
+  # fmt: skip
+  z= a + \
+     b
+  return x+y+z",
+        r"def f():
+    # fmt: skip-next-line
+    x=  max(
+a,   b
+  )
+    y= [
+    a,b
+  ] # fmt: skip
+    # fmt: skip
+    z= a + \
+     b
+    return x + y + z",
+    );
+}
+
+#[test]
+fn formatting_skip_requires_a_matching_comment_token() {
+    check_format_default(
+        r##""""
+# fmt: skip
+(
+"""
+s="# fmt: skip"
+a=1 # fmt: skipper
+# fmt: skip-next-line please
+b=2 # fmt: skip-next-line
+c=3"##,
+        r##""""
+# fmt: skip
+(
+"""
+s = "# fmt: skip"
+a = 1  # fmt: skipper
+# fmt: skip-next-line please
+b = 2  # fmt: skip-next-line
+c = 3"##,
+    );
+}
+
+#[test]
+fn formatting_skip_breaks_alignment_groups_and_preserves_final_spacing() {
+    check_format_style(
+        "a:uint256\r\nmid:uint256\r\n# fmt: skip-next-line\r\nvery_long:   bool\r\nx:bool\r\nyy:bool\r\nend:bool # fmt: skip   \r\n\r\n",
+        "a:   uint256\r\nmid: uint256\r\n# fmt: skip-next-line\r\nvery_long:   bool\r\nx:  bool\r\nyy: bool\r\nend:bool # fmt: skip   \r\n",
+        json!({"tabSize":4, "insertSpaces": true, "trimFinalNewlines":true}),
+        json!({"align_declarations":true}),
+    );
+    check_format_default("a=1\n# fmt: skip\nb=(2]", "a=1\n# fmt: skip\nb=(2]");
+}
+
+#[test]
+fn formatting_aligns_assignment_columns_within_each_kind() {
+    check_format_rules(
+        r#"def record():
+  v:IVault=self.vault
+  self.pps=staticcall v.pricePerShare()
+  self.assets=staticcall v.convertToAssets(1)
+  a:bool=True
+  debt:uint256=0
+  b=1
+  longer=2# fmt: skip
+  c=3
+  self.pay(user=a,amount=debt)
+  self.pay(
+   x=1,
+   balance=2,
+  )"#,
+        r#"def record():
+    v: IVault = self.vault
+    self.pps    = staticcall v.pricePerShare()
+    self.assets = staticcall v.convertToAssets(1)
+    a: bool       = True
+    debt: uint256 = 0
+    b = 1
+    longer=2# fmt: skip
+    c = 3
+    self.pay(user=a, amount=debt)
+    self.pay(
+        x=1,
+        balance=2,
+    )"#,
+        json!({"align_assignments":true}),
+    );
+}
+
+#[test]
+fn formatting_aligns_inline_comments_in_calls_and_ignores_literal_markers() {
+    check_format_rules(
+        r##"def f():
+  call(
+    AMM_ID,# AMM
+    CONTROLLER_ID,# controller
+    # separator
+    x,# first
+    y,# second
+  )
+  self.m["=#"]=1# x # y
+  self.balances[user]=2# z
+  assert p==1# check"##,
+        r##"def f():
+    call(
+        AMM_ID,         # AMM
+        CONTROLLER_ID,  # controller
+        # separator
+        x,  # first
+        y,  # second
+    )
+    self.m["=#"]        = 1  # x # y
+    self.balances[user] = 2  # z
+    assert p == 1            # check"##,
+        json!({"align_assignments":true,"align_inline_comments":true}),
+    );
+}
+
+#[test]
+fn formatting_alignments_compose_in_source_order() {
+    check_format_rules(
+        "A:constant(bool)=True# flag  \nLONG:constant(uint256)=1# count",
+        "A:    constant(bool)    = True  # flag\nLONG: constant(uint256) = 1     # count",
+        json!({"align_declarations":true,"align_assignments":true,"align_inline_comments":true}),
+    );
+}
+
+#[test]
+fn formatting_spaces_top_level_definitions_and_keeps_attached_comments() {
+    check_format_rules(
+        r#"from api import Token
+event Sent:
+  to:address
+
+
+
+struct Position:
+  x:uint256
+# Account balance
+@ external
+@view
+def balance(
+    owner: address
+) -> uint256:
+    ...
+interface TokenInfo:
+    def get() -> uint256: view
+    def name() -> String[10]: view"#,
+        r#"from api import Token
+
+
+event Sent:
+    to: address
+
+
+struct Position:
+    x: uint256
+
+
+# Account balance
+@external
+@view
+def balance(
+    owner: address
+) -> uint256:
+    ...
+
+
+interface TokenInfo:
+    def get() -> uint256: view
+    def name() -> String[10]: view"#,
+        json!({"top_level_blank_lines": 2}),
+    );
+}
+
+#[test]
+fn formatting_spacing_respects_skips_literals_and_incomplete_headers() {
+    let source = r#"# pragma version 0.4.3
+@external
+def f():
+    """
+def example():
+    pass
+    """
+    pass
+# fmt: skip-next-line
+@external
+def g():
+    pass
+
+# Section
+
+struct Item:
+    value: uint256
+def partial(x: uint256)"#;
+    check_format_rules(source, source, json!({"top_level_blank_lines": 2}));
+}
+
+#[test]
+fn formatting_spacing_uses_crlf_and_can_remove_all_blank_lines() {
+    check_format_rules(
+        "x:uint256\r\n@ external\r\ndef ping( ): ...\r\n",
+        "x: uint256\r\n\r\n\r\n@external\r\ndef ping(): ...\r\n",
+        json!({"top_level_blank_lines": 2}),
+    );
+    check_format_rules(
+        "x:uint256\r\n   \r\n\r\ndef ping( ): ...",
+        "x: uint256\r\ndef ping(): ...",
+        json!({"top_level_blank_lines": 0}),
+    );
+}
+
+#[test]
+fn formatting_compact_power_only_changes_exponentiation() {
+    check_format_rules(
+        "x = 10 ** 18 * p[0] ** (n - 1)\ny = -a ** -2\nz **= 2\ns = \"10 ** 18\"  # 10 ** 18\na ** 2  # fmt: skip",
+        "x = 10**18 * p[0]**(n - 1)\ny = -a**-2\nz **= 2\ns = \"10 ** 18\"  # 10 ** 18\na ** 2  # fmt: skip",
+        json!({"compact_power": true}),
+    );
+    check_format_default("v=10**18", "v = 10 ** 18");
+}
+
+#[test]
+fn formatting_indents_multiline_signatures_separately_from_calls() {
+    check_format_rules(
+        "def f(\n x:uint256=1,\n y:uint256=2,\n):\n  self.g(\n x,y\n )",
+        "def f(\n        x: uint256 = 1,\n        y: uint256 = 2,\n    ):\n    self.g(\n        x, y\n    )",
+        json!({"indent_multiline_signatures":true}),
+    );
+}
+
+#[test]
+fn formatting_pragma_spacing_leaves_other_comments_and_strings_alone() {
+    check_format_rules(
+        "#pragma version 0.4.3\n#pragmaX\n# @version 0.3.10\nx = 1  #pragma version\n\"\"\"\n#pragma version 0.4.3\n\"\"\"",
+        "# pragma version 0.4.3\n#pragmaX\n# @version 0.3.10\nx = 1  #pragma version\n\"\"\"\n#pragma version 0.4.3\n\"\"\"",
+        json!({"space_after_pragma_hash":true}),
+    );
+    check_format_rules(
+        "# pragma nonreentrancy on\n#  pragma optimize codesize",
+        "#pragma nonreentrancy on\n#pragma optimize codesize",
+        json!({"space_after_pragma_hash":false}),
+    );
+}
+
+#[test]
+fn formatting_reloads_the_nearest_config_within_the_workspace_folder() {
+    let dir = Scratch::new("formatter config");
+    let file = dir.uri("contracts/nested/Token.vy");
+    let outer = json!({"uri":dir.uri("")});
+    let inner = json!({"uri":dir.uri("contracts")});
+    let mut ws = workspace(&json!({"workspaceFolders":[outer,inner]}));
+    ws.open(file.clone(), Document::open("def f():\n    a=1", 1));
+    let options = lsp_types::FormattingOptions {
+        tab_size: 2,
+        insert_spaces: true,
+        ..Default::default()
+    };
+    let format = || {
+        let edits = ws.format(&file, options.clone()).unwrap().unwrap();
+        assert_eq!(edits.len(), 1);
+        edits[0].new_text.clone()
+    };
+    dir.write("snekplate.toml", "[format]\nindent_width = 8");
+    assert_eq!(format(), "  a = 1");
+    dir.write("contracts/snekplate.toml", "[format]\nindent_width = 4");
+    assert_eq!(format(), "    a = 1");
+    let nearest = "contracts/nested/snekplate.toml";
+    dir.write(nearest, "[format]\nuse_tabs = true");
+    assert_eq!(format(), "\ta = 1");
+    dir.write(nearest, "[format]\nindent_width = 3");
+    assert_eq!(format(), "   a = 1");
+}
+
+#[test]
 fn formatting_leaves_installed_files_untouched() {
     let dir = Scratch::new("formatting");
+    dir.write("snekplate.toml", "invalid config");
     let source = "val:uint256=1";
     let lib = dir.write(&format!("{SITE}/lib.vy"), source);
     let mut ws = workspace(&json!({"rootUri":dir.uri("")}));
