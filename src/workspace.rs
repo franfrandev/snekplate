@@ -1,4 +1,5 @@
 //! Open buffers shadow disk snapshots. Only reference searches enumerate the workspace.
+mod checks;
 use crate::analysis::{Access, Document, Import, Modules, Role, Site};
 use crate::builtins;
 use crate::libraries::{Environment, Libraries};
@@ -37,6 +38,9 @@ struct Snapshot {
 
 #[derive(Default)]
 pub struct Workspace {
+    checks: HashMap<String, checks::Saved>,
+    compiler_path: Option<PathBuf>,
+    disable_checks: bool,
     roots: Vec<PathBuf>,
     open: HashMap<String, Document>,
     buffers: HashMap<PathBuf, String>,
@@ -88,6 +92,10 @@ impl Workspace {
             })
             .collect();
         let mut ws = Self {
+            compiler_path: init["initializationOptions"]["compilerPath"]
+                .as_str()
+                .map(PathBuf::from),
+            disable_checks: init["initializationOptions"]["checkOnSave"] == false,
             roots,
             search_paths,
             env,
