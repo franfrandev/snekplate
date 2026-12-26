@@ -1,5 +1,6 @@
 mod analysis;
 mod builtins;
+mod compiler;
 mod formatting;
 mod hover;
 mod libraries;
@@ -101,12 +102,15 @@ fn query(
         let options = serde_json::from_value(p["options"].clone()).map_err(|_| invalid())?;
         return Ok(json!(docs.format(uri, &options)));
     }
+    if method == "textDocument/diagnostic" {
+        return Ok(docs.diagnostics(uri).map_or(
+            Value::Null,
+            |(_, items)| json!({"kind":"full", "items":items}),
+        ));
+    }
     let Some(doc) = docs.prepare(uri) else {
         return Ok(Value::Null);
     };
-    if method == "textDocument/diagnostic" {
-        return Ok(json!({"kind":"full", "items":doc.diagnostics()}));
-    }
     if method == "textDocument/semanticTokens/full" {
         return Ok(json!({"data":doc.tokens()}));
     }
@@ -152,6 +156,14 @@ fn query(
     })
 }
 
+fn reply(docs: &mut Workspace, r: Request, format: &MarkupKind) -> Message {
+    let response = match query(docs, &r.method, &r.params, format) {
+        Ok(result) => Response::new_ok(r.id, result),
+        Err((code, message)) => Response::new_err(r.id, code as i32, message),
+    };
+    Message::Response(response)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().skip(1).any(|s| s == "--version") {
         println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
@@ -170,7 +182,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         == Some(&Value::Bool(true));
     let mut capabilities = json!({
         "positionEncoding": "utf-16",
-        "textDocumentSync": { "openClose": true, "change": TextDocumentSyncKind::INCREMENTAL },
+        "textDocumentSync": { "openClose": true, "save": true, "change": TextDocumentSyncKind::INCREMENTAL },
         "definitionProvider": true,
         "implementationProvider": true,
         "completionProvider": { "triggerCharacters": [".", "@", "(", ","] },
@@ -193,19 +205,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let format = hover_format(&init);
     let mut docs = Workspace::new(&init);
     let mut refresh_id = 0;
-    for msg in &conn.receiver {
-        match msg {
-            Message::Request(r) => {
+    enum Event {
+        Compiler(compiler::Report),
+        Client(Message),
+    }
+    let (submit, results, worker) = compiler::worker();
+    let mut pending = Vec::<Request>::new();
+    loop {
+        let event = crossbeam_channel::select! {
+            recv(results) -> report => Event::Compiler(report?),
+            recv(conn.receiver) -> msg => match msg {
+                Ok(message) => Event::Client(message),
+                Err(_) => break,
+            }
+        };
+        let (files, needs_refresh) = match event {
+            Event::Compiler(report) => {
+                let Some(uri) = docs.finish(report) else {
+                    continue;
+                };
+                (std::collections::BTreeSet::from([uri]), true)
+            }
+            Event::Client(Message::Request(r)) => {
                 if conn.handle_shutdown(&r)? {
                     break;
                 }
-                let response = match query(&mut docs, &r.method, &r.params, &format) {
-                    Ok(result) => Response::new_ok(r.id, result),
-                    Err((code, message)) => Response::new_err(r.id, code as i32, message),
-                };
-                conn.sender.send(Message::Response(response))?;
+                // Without refresh support the client's first pull after
+                // save may be its only one. Defer just that response.
+                if pull
+                    && !refresh
+                    && r.method == "textDocument/diagnostic"
+                    && r.params["textDocument"]["uri"]
+                        .as_str()
+                        .is_some_and(|uri| docs.checking(uri))
+                {
+                    pending.push(r);
+                } else {
+                    conn.sender.send(reply(&mut docs, r, &format))?;
+                }
+                continue;
             }
-            Message::Notification(n) => {
+            Event::Client(Message::Notification(n)) if n.method == "textDocument/didSave" => {
+                let Some(uri) = n.params["textDocument"]["uri"].as_str() else {
+                    continue;
+                };
+                if let Some(job) = docs.save(uri) {
+                    submit.send(job)?;
+                    continue;
+                }
+                // The executable may have disappeared since the last save.
+                if !docs.clear_check(uri) {
+                    continue;
+                }
+                (std::collections::BTreeSet::from([uri.to_owned()]), true)
+            }
+            Event::Client(Message::Notification(n)) => {
                 if n.method == "exit" {
                     break;
                 }
@@ -217,38 +271,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                 };
-                let dependents = if exports_changed {
-                    docs.importers(&uri)
-                } else {
-                    Vec::new()
-                };
-                if pull {
-                    if refresh && !dependents.is_empty() {
-                        refresh_id += 1;
-                        conn.sender.send(Message::Request(Request::new(
-                            refresh_id.into(),
-                            "workspace/diagnostic/refresh".into(),
-                            Value::Null,
-                        )))?;
-                    }
-                    continue;
+                let mut files = docs.invalidate(&uri);
+                if exports_changed {
+                    files.extend(docs.importers(&uri));
                 }
-                for file in std::iter::once(uri).chain(dependents) {
-                    let report = match docs.prepare(&file) {
-                        Some(doc) => {
-                            json!({"uri":file,"version":doc.version,"diagnostics":doc.diagnostics()})
-                        }
-                        None => json!({"uri":file,"diagnostics":[]}),
-                    };
-                    conn.sender.send(Message::Notification(Notification::new(
-                        "textDocument/publishDiagnostics".into(),
-                        report,
-                    )))?;
+                let needs_refresh = !files.is_empty();
+                files.insert(uri);
+                (files, needs_refresh)
+            }
+            Event::Client(Message::Response(_)) => continue,
+        };
+        if pull {
+            if refresh && needs_refresh {
+                refresh_id += 1;
+                conn.sender.send(Message::Request(Request::new(
+                    refresh_id.into(),
+                    "workspace/diagnostic/refresh".into(),
+                    Value::Null,
+                )))?;
+            }
+            for r in std::mem::take(&mut pending) {
+                if r.params["textDocument"]["uri"]
+                    .as_str()
+                    .is_some_and(|uri| docs.checking(uri))
+                {
+                    pending.push(r);
+                } else {
+                    conn.sender.send(reply(&mut docs, r, &format))?;
                 }
             }
-            _ => {}
+        } else {
+            for file in files {
+                let report = match docs.diagnostics(&file) {
+                    Some((version, items)) => {
+                        json!({"uri":file,"version":version,"diagnostics":items})
+                    }
+                    None => json!({"uri":file,"diagnostics":[]}),
+                };
+                conn.sender.send(Message::Notification(Notification::new(
+                    "textDocument/publishDiagnostics".into(),
+                    report,
+                )))?;
+            }
         }
     }
+    drop(docs);
+    drop(submit);
+    let _ = worker.join();
     drop(conn);
     io.join()?;
     Ok(())

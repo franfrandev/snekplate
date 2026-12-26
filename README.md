@@ -54,7 +54,24 @@ Navigation follows direct imports. Snekplate doesn't load JSON ABIs, and it does
 
 Snekplate checks open files as you type. It flags unmatched brackets and quotes, incomplete headers and assignments, missing bodies, duplicate declarations and parameters, invalid integer and byte widths, and unknown members of `self` and directly imported modules. Unresolved imports produce warnings. Unsaved changes in imported modules count too.
 
-These checks work without compiling the contract. Use the Vyper compiler for full syntax and type checking.
+### Compiler checks on save
+
+Saving an open `.vy` file also runs `vyper --standard-json` in the background when a compiler is available. Snekplate requests the ABI for the saved contract to check types and calls without generating bytecode. Imported files use their open buffers where available. Interfaces and installed libraries are checked as dependencies only.
+
+Compiler diagnostics are labeled `vyper`. Editing the contract or one of its inputs clears outdated compiler results. Native `snekplate` diagnostics continue as you type, even if the compiler is missing or times out. Save the contract again to refresh its compiler diagnostics.
+
+Snekplate looks for Vyper in the editor's active `VIRTUAL_ENV`, then on `PATH`. To select a specific compiler in a trusted project, pass an absolute path or a path relative to the first workspace folder in the LSP client's initialization options.
+
+```json
+{
+  "initializationOptions": {
+    "checkOnSave": true,
+    "compilerPath": ".venv/bin/vyper"
+  }
+}
+```
+
+On Windows, use `.venv/Scripts/vyper.exe`. Set `checkOnSave` to `false` for native checks only. The compiler must support standard JSON input. This integration has been tested with Vyper 0.4.3.
 
 ## Libraries and the standard library
 

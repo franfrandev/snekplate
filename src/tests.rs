@@ -2325,3 +2325,122 @@ fn valid_examples_have_no_diagnostics() {
         assert_eq!(ws.prepare(&uri).unwrap().diagnostics(), [], "{file}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Compiler diagnostics
+// ---------------------------------------------------------------------------
+
+#[test]
+fn vyper_locations_use_utf16_and_respect_the_saved_file() {
+    let source = "# 🐍\r\n    log IERC20.Transfer(sender=address(_vault), receiver=0)";
+    let lines = syntax::parse(source);
+    let path = std::path::Path::new("example.vy");
+    let offset = source.find("address").unwrap();
+    let issue = json!({
+        "type":"StructureException","message":"Value is not callable","severity":"error",
+        "sourceLocation":{"file":"example.vy"},
+        "formattedMessage":"Value is not callable\n\n  contract \"example.vy:2\", function \"__init__\", line 2:31 \n"
+    });
+    let items = compiler::diagnostics(
+        &json!({"errors":[issue, issue, {
+            "severity":"warning","message":"warning","sourceLocation":{"start":offset,"end":offset+7}
+        },{
+            "message":"invalid","sourceLocation":{"lineno":1, "col_offset":6}
+        },{
+            "message":"bad import","sourceLocation":{"file":"example.vy"},
+            "formattedMessage":"contract \"lib.vy:2\", line 2:31"
+        }]}),
+        path,
+        &lines,
+    );
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0].range, Range::new(pos(1, 31), pos(1, 38)));
+    assert_eq!(items[0].source.as_deref(), Some("vyper"));
+    assert_eq!(items[1].range, items[0].range);
+    assert_eq!(
+        items[1].severity,
+        Some(lsp_types::DiagnosticSeverity::WARNING)
+    );
+    assert_eq!(items[2].range.start, pos(0, 4));
+    assert_eq!(items[3].range, Range::default());
+    assert!(items[3].message.contains("lib.vy"));
+}
+
+#[test]
+fn save_uses_transitive_buffers_and_discards_superseded_results() {
+    let dir = Scratch::new("check");
+    let uri = dir.uri("main.vy");
+    let api = dir.write("lib/api.vyi", "import main\ndef old(): view");
+    dir.write("lib/data.vy", "from . import api");
+    dir.write("unused.vy", "x: uint256");
+    dir.write("tools/vyper", "");
+    let mut ws = workspace(
+        &json!({"rootUri":dir.uri(""),"initializationOptions":{"compilerPath":"tools/vyper"}}),
+    );
+    let source = "from lib import data\ndef broken():\n    return self.unknown";
+    ws.open(uri.clone(), Document::open(source, 1));
+    let new = "import main\ndef updated(): view";
+    ws.open(api.clone(), Document::open(new, 2));
+    let first = ws.save(&uri).unwrap();
+    let input = first.input();
+    let sources = input["sources"].as_object().unwrap();
+    assert_eq!(sources.len(), 3);
+    assert!(sources.values().any(|entry| entry["content"] == new));
+    assert!(sources.values().any(|entry| entry["content"] == source));
+    let selection = input["settings"]["outputSelection"].as_object().unwrap();
+    assert_eq!(selection.len(), 1);
+    assert_eq!(selection.values().next().unwrap(), &json!(["abi"]));
+    let job = ws.save(&uri).unwrap();
+    assert!(first.cancelled.load(std::sync::atomic::Ordering::Relaxed));
+    let result = |job: compiler::Job| compiler::Report {
+        uri: job.uri,
+        cancelled: job.cancelled,
+        diagnostics: vec![lsp_types::Diagnostic {
+            range: Range::new(pos(1, 4), pos(1, 10)),
+            message: "bad type".into(),
+            source: Some("vyper".into()),
+            ..Default::default()
+        }],
+    };
+    assert!(ws.finish(result(first)).is_none());
+    assert!(ws.checking(&uri));
+    assert!(ws.finish(result(job)).is_some());
+    assert_eq!(ws.diagnostics(&uri).unwrap().1.len(), 2);
+    assert!(ws.invalidate(&api).contains(&uri));
+    let native = ws.diagnostics(&uri).unwrap().1;
+    assert_eq!(native.len(), 1);
+    assert_eq!(native[0].source.as_deref(), Some("snekplate"));
+    let stale = ws.save(&uri).unwrap();
+    ws.close(&uri);
+    ws.invalidate(&uri);
+    ws.open(uri.clone(), Document::open(source, 1));
+    let _next = ws.save(&uri).unwrap();
+    assert!(ws.finish(result(stale)).is_none());
+}
+
+#[test]
+fn compiler_is_optional_and_only_checks_open_project_contracts() {
+    let dir = Scratch::new("optional-check");
+    let main = dir.uri("main.vy");
+    let interface = dir.uri("main.vyi");
+    let library = dir.write(&format!("{SITE}/lib.vy"), "x: uint256");
+    dir.write("compiler", "");
+    for options in [
+        json!({"compilerPath":"compiler", "checkOnSave":false}),
+        json!({}),
+        json!({"compilerPath":"missing"}),
+    ] {
+        let mut ws = workspace(&json!({"rootUri":dir.uri(""),"initializationOptions":options}));
+        ws.open(main.clone(), Document::open("x: uint7", 1));
+        assert!(ws.save(&main).is_none());
+        assert_eq!(ws.diagnostics(&main).unwrap().1.len(), 1);
+    }
+    let mut ws = workspace(
+        &json!({"rootUri":dir.uri(""),"initializationOptions":{"compilerPath":"compiler"}}),
+    );
+    assert!(ws.save(&main).is_none());
+    for uri in [&interface, &library, "untitled:contract"] {
+        ws.open(uri.to_owned(), Document::open("", 1));
+        assert!(ws.save(uri).is_none());
+    }
+}

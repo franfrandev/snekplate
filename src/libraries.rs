@@ -119,7 +119,7 @@ impl Libraries {
 
 /// Drop `.` and resolve `..` without touching the disk, so paths compare with the
 /// workspace roots, which are not canonical either.
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {

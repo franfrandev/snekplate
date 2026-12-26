@@ -624,3 +624,141 @@ fn diagnostics_update_importers_when_a_module_changes() {
         }
     }
 }
+
+// A small stand-in lets CI exercise the real stdio worker without a Python
+// installation. The compiler deliberately returns success with JSON errors.
+#[cfg(unix)]
+#[test]
+fn compiler_diagnostics_on_save() {
+    use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc, time::Duration};
+    let temp = std::env::temp_dir().join(format!("snekplate compiler {}", std::process::id()));
+    fs::create_dir(&temp).unwrap();
+    let compiler = temp.join("vyper");
+    fs::write(&compiler, r#"#!/bin/sh
+test "$1" = "--standard-json" || exit 1
+case "$(cat)" in
+  *slow*) exec sleep 15 ;;
+  *broken*) echo '{"errors":[{"severity":"error","type":"TypeMismatch","message":"Expected address","sourceLocation":{"lineno":1,"col_offset":0}}]}' ;;
+  *) echo '{"contracts":{}}' ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+
+    for (pull, refresh) in [(false, false), (true, false), (true, true)] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_snekplate"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            while let Some(message) = Message::read(&mut output).unwrap() {
+                tx.send(message).unwrap();
+            }
+        });
+        let receive = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut send = |id: i32, method: &str, params: Value| {
+            let msg = if id == 0 {
+                Message::Notification(Notification::new(method.into(), params))
+            } else {
+                Message::Request(Request::new(id.into(), method.into(), params))
+            };
+            msg.write(&mut input).unwrap();
+        };
+        let caps = if pull {
+            json!({"textDocument":{"diagnostic":{}},"workspace":{"diagnostics":{"refreshSupport":refresh}}})
+        } else {
+            json!({})
+        };
+        send(
+            1,
+            "initialize",
+            json!({"capabilities":caps,"initializationOptions":{"compilerPath":compiler}}),
+        );
+        let Message::Response(init) = receive() else {
+            panic!()
+        };
+        assert_eq!(
+            init.result.unwrap()["capabilities"]["textDocumentSync"]["save"],
+            true
+        );
+        send(0, "initialized", json!({}));
+        let uri = module_uri("main.vy");
+        let text_doc = json!({"textDocument":{"uri":uri}});
+        send(
+            0,
+            "textDocument/didOpen",
+            json!({"textDocument":{"uri":uri,"languageId":"vyper","text":"broken: uint7","version":1}}),
+        );
+
+        for (i, (version, text, count)) in [
+            (1, None, 1),
+            (1, None, 2),
+            (2, Some("fixed: uint256"), 0),
+            (2, None, 0),
+            (3, Some("slow: uint256"), 0),
+            (4, Some("latest: uint7"), 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(text) = text {
+                if version == 4 {
+                    send(0, "textDocument/didSave", text_doc.clone());
+                    // A blocked compiler must not block unrelated requests.
+                    send(40, "textDocument/semanticTokens/full", text_doc.clone());
+                    let Message::Response(r) = receive() else {
+                        panic!()
+                    };
+                    assert_eq!(r.id, 40.into());
+                }
+                send(
+                    0,
+                    "textDocument/didChange",
+                    json!({"textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":text}]}),
+                );
+            } else if i > 0 {
+                send(0, "textDocument/didSave", text_doc.clone());
+                if refresh {
+                    let Message::Request(r) = receive() else {
+                        panic!()
+                    };
+                    assert_eq!(r.method, "workspace/diagnostic/refresh");
+                }
+            }
+            let issues = if pull {
+                send(i as i32 + 2, "textDocument/diagnostic", text_doc.clone());
+                let Message::Response(r) = receive() else {
+                    panic!()
+                };
+                r.result.unwrap()["items"].clone()
+            } else {
+                let Message::Notification(n) = receive() else {
+                    panic!()
+                };
+                assert_eq!(n.method, "textDocument/publishDiagnostics");
+                assert_eq!(n.params["version"], version);
+                n.params["diagnostics"].clone()
+            };
+            assert_eq!(issues.as_array().unwrap().len(), count, "{issues}");
+            if count == 2 {
+                assert_eq!(issues[0]["source"], "vyper");
+                assert_eq!(issues[0]["code"], "TypeMismatch");
+                assert_eq!(issues[1]["source"], "snekplate");
+            } else if count == 1 {
+                assert_eq!(issues[0]["source"], "snekplate");
+            }
+        }
+        send(20, "shutdown", Value::Null);
+        let Message::Response(r) = receive() else {
+            panic!()
+        };
+        assert_eq!(r.id, 20.into());
+        send(0, "exit", Value::Null);
+        assert!(child.wait().unwrap().success());
+        reader.join().unwrap();
+    }
+    fs::remove_dir_all(temp).unwrap();
+}
