@@ -432,6 +432,24 @@ pub fn decorator(name: &str) -> Option<Documentation> {
     ))
 }
 
+pub fn pragma(name: &str) -> Option<Text> {
+    pragma_docs(name)
+}
+
+catalog! {
+    PRAGMAS, pragma_docs, Text;
+        "version" => "Compiler versions that accept this file. 0.4.3 means exactly that version, ^0.4.3 also allows later 0.4 releases.",
+        "optimize" => "Optimizes the bytecode for gas or codesize, or not at all.",
+        "evm-version" => "EVM version to generate code for. The target chain must support it.",
+        "nonreentrancy" => {
+            "Set to on to guard every external function and public getter with the reentrancy lock, except those marked reentrant."
+        },
+        "enable-decimals" => "Allows the decimal type.",
+        "experimental-codegen" | "venom-experimental" => {
+            "Compiles with the experimental Venom pipeline."
+        },
+}
+
 catalog! {
     DECORATORS, decorator_docs, Text;
         "external" => "Exposes a function through the contract ABI.",
