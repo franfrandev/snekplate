@@ -1939,6 +1939,54 @@ fn formatting_preserves_literals_operators_and_docstrings() {
 }
 
 #[test]
+fn formatting_tells_leading_operators_from_signs() {
+    check_format_default(
+        r#"def f():
+    x: int256 = (
+        - a
+        +b  # fees
+
+        # then the rest
+        -convert(c[0], int256)
+        * - d
+        -"1"
+    )
+    y: int256 = x \
+        -b + \
+        - c
+    g(
+        a,
+        - b, [
+            - 1,
+        ]
+        - c,
+    )
+    - z"#,
+        r#"def f():
+    x: int256 = (
+        -a
+        + b  # fees
+
+        # then the rest
+        - convert(c[0], int256)
+        * -d
+        - "1"
+    )
+    y: int256 = x \
+        - b + \
+        -c
+    g(
+        a,
+        -b, [
+            -1,
+        ]
+        - c,
+    )
+    -z"#,
+    );
+}
+
+#[test]
 fn formatting_obeys_newline_and_whitespace_preferences() {
     check_format(
         "def f( ):\r\n  pass   \r\n \r\n",

@@ -67,8 +67,14 @@ fn gap(tokens: &[Token], i: usize, layout: &Layout) -> &'static str {
     if matches!(a, "(" | "[" | "{" | "@") || matches!(b, ")" | "]" | "}" | "," | ":") {
         return "";
     }
-    if matches!(a, "+" | "-" | "~") && (i == 1 || !operand(&tokens[i - 2])) {
-        return "";
+    if matches!(a, "+" | "-" | "~") {
+        // An operator at the start of a line can continue the previous one.
+        let binary = i
+            .checked_sub(2)
+            .map_or(layout.operand, |n| operand(&tokens[n]));
+        if !binary {
+            return "";
+        }
     }
     // A dot can also start a relative import, an ellipsis, or a decimal.
     if b == "." {
@@ -108,6 +114,8 @@ struct Layout {
     brackets: Vec<char>,
     signature: bool,
     backslash: bool,
+    /// Whether the statement so far ends with a value, ignoring comments.
+    operand: bool,
 }
 
 impl Layout {
@@ -126,6 +134,7 @@ impl Layout {
         };
         let mut depth = self.indents.len() - 1;
         if self.brackets.is_empty() && !self.backslash && !line.in_triple_string() {
+            self.operand = false;
             let width = raw
                 .chars()
                 .take_while(|c| matches!(c, ' ' | '\t'))
@@ -182,6 +191,12 @@ impl Layout {
             }
         }
         self.backslash = tokens.last()?.kind == Kind::Punct && tokens.last()?.text == "\\";
+        if let Some(t) = tokens
+            .iter()
+            .rfind(|t| t.kind != Kind::Comment && t.text != "\\")
+        {
+            self.operand = operand(t);
+        }
         if line.in_triple_string() {
             // Leading and trailing whitespace here can be part of a literal.
             return Some(raw.to_owned());
