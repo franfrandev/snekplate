@@ -809,6 +809,40 @@ impl Document {
         sites
     }
 
+    /// The URIs of the modules whose `method` this document overrides, from the
+    /// `@override(module)` decorators above its definition.
+    pub fn overrides(&self, method: &str) -> Vec<&str> {
+        let mut found = vec![];
+        let mut modules = vec![];
+        let mut base = 0;
+        for item in &self.items {
+            let start = base;
+            base += item.lines.len() as u32;
+            // Each top-level decorator, comment and definition is an item of its own.
+            let tokens = &item.lines[0].tokens;
+            match tokens.first() {
+                Some(t) if t.kind == Kind::Comment => {}
+                Some(t) if t.text == "@" => {
+                    let s = statements(&item.lines);
+                    if let Some([_, decorator, open, module, ..]) = s.first().map(|s| &s[..])
+                        && decorator.token.text == "override"
+                        && open.token.text == "("
+                        && let Some((site, group)) =
+                            self.resolve(Position::new(start + module.line, module.token.col))
+                        && site.role == Role::Module
+                    {
+                        modules.extend(group.origin.as_deref());
+                    }
+                }
+                Some(t) if t.text == "def" && tokens.get(1).is_some_and(|t| t.text == method) => {
+                    found.append(&mut modules);
+                }
+                _ => modules.clear(),
+            }
+        }
+        found
+    }
+
     pub fn declaration_site(&self, key: &str) -> Option<Site> {
         self.sites(None, key)
             .iter()

@@ -2126,6 +2126,134 @@ fn module_interface_usages_are_deduplicated_and_skip_private_members() {
 }
 
 // ---------------------------------------------------------------------------
+// Abstract methods
+// ---------------------------------------------------------------------------
+
+#[test]
+fn abstract_methods_link_to_their_overrides() {
+    let mut ws = Workspace::default();
+    let uri = |file: &str| project_uri(&format!("abstract/{file}.vy"));
+    let base =
+        "def move():\n    self.hook()\n@abstract\ndef hook(): ...\n@abstract\ndef other(): ...";
+    // `mid` passes the method on, and `top` finally implements it.
+    let mid = "import base as b\ninitializes: b\n@abstract\n@override(b)\ndef hook(): ...\ndef run():\n    b.hook()";
+    let top = "import mid\ninitializes: mid\n# Both comments and other\n@override(\n    mid\n)\n# decorators can sit in between.\n@view\ndef hook():\n    pass\ndef go():\n    self.hook()";
+    let side = "import base\ninitializes: base\n@override(base)\ndef hook():\n    pass\ndef go():\n    self.hook()";
+    for (file, text) in [
+        ("base", base),
+        ("mid", mid),
+        ("top", top),
+        ("side", side),
+        // None of these override the method.
+        ("name", "import base\ndef hook():\n    pass"),
+        ("bare", "import base\n@override\ndef hook():\n    pass"),
+        (
+            "none",
+            "import missing\n@override(missing)\ndef hook():\n    pass",
+        ),
+        (
+            "gap",
+            "import base\n@override(base)\nx: uint256\ndef hook():\n    pass",
+        ),
+        (
+            "loop",
+            "import loop\n@override(loop)\ndef hook():\n    pass",
+        ),
+    ] {
+        ws.open(uri(file), Document::open(text, 1));
+    }
+    let find = |ws: &mut Workspace, file: &str, p: Position, method: &str| {
+        locations(request(ws, &uri(file), p, method))
+    };
+    let implementations = [
+        (uri("mid"), at(mid, "def $hook")),
+        (uri("side"), at(side, "def $hook")),
+        (uri("top"), at(top, "def $hook")),
+    ];
+    for (file, p) in [
+        ("base", at(base, "def $hook")),
+        ("base", at(base, "self.$hook")),
+        ("mid", at(mid, "b.$hook")),
+    ] {
+        assert_eq!(find(&mut ws, file, p, "implementation"), implementations);
+    }
+    assert_eq!(
+        find(&mut ws, "mid", at(mid, "def $hook"), "implementation"),
+        [(uri("top"), at(top, "def $hook"))]
+    );
+    assert_eq!(
+        find(&mut ws, "top", at(top, "def $hook"), "implementation"),
+        []
+    );
+    assert_eq!(
+        find(&mut ws, "base", at(base, "def $other"), "implementation"),
+        []
+    );
+
+    // Usages follow the chain both ways but not to the other override in `side`.
+    assert_eq!(
+        find(&mut ws, "top", at(top, "def $hook"), "references"),
+        [
+            (uri("base"), at(base, "self.$hook")),
+            (uri("base"), at(base, "def $hook")),
+            (uri("mid"), at(mid, "def $hook")),
+            (uri("mid"), at(mid, "b.$hook")),
+            (uri("top"), at(top, "self.$hook")),
+        ]
+    );
+    let all = find(&mut ws, "base", at(base, "def $hook"), "references");
+    assert_eq!(all.len(), 7, "{all:?}");
+
+    // Rename keeps to the declaration and its direct references.
+    let result = rename(&mut ws, &uri("top"), at(top, "def $hook"), "check").unwrap();
+    assert_eq!(result["changes"].as_object().unwrap().len(), 1);
+
+    ws.buffer(&uri("side"))
+        .unwrap()
+        .change(vec![change(pos(2, 0), pos(3, 0), "")], 2)
+        .unwrap();
+    let left = find(&mut ws, "base", at(base, "def $hook"), "implementation");
+    assert_eq!(
+        left,
+        [implementations[0].clone(), implementations[2].clone()]
+    );
+}
+
+#[test]
+fn overrides_follow_abstract_modules_in_installed_packages() {
+    let dir = Scratch::new("abstract");
+    let base = "def move():\n    self.hook()\n@abstract\ndef hook(): ...";
+    let lib = dir.write(&format!("{SITE}/pkg/base.vy"), base);
+    let mid = dir.write(
+        &format!("{SITE}/pkg/mid.vy"),
+        "from . import base\n@abstract\n@override(base)\ndef hook(): ...",
+    );
+    let source = "from pkg import mid\nfrom pkg import base\n@override(mid)\ndef hook():\n    pass\ndef go():\n    base.hook()";
+    let main = dir.write("main.vy", source);
+    let mut ws = workspace(&json!({"rootUri":dir.uri("")}));
+    ws.open(main.clone(), Document::open(source, 1));
+    let hook = at(source, "def $hook");
+    assert_eq!(
+        locations(request(
+            &mut ws,
+            &main,
+            at(source, "base.$hook"),
+            "implementation"
+        )),
+        [(mid.clone(), pos(3, 4)), (main.clone(), hook)]
+    );
+    assert_eq!(
+        locations(request(&mut ws, &main, hook, "references")),
+        [
+            (lib.clone(), at(base, "self.$hook")),
+            (lib, at(base, "def $hook")),
+            (mid, pos(3, 4)),
+            (main, at(source, "base.$hook")),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Formatting
 // ---------------------------------------------------------------------------
 
