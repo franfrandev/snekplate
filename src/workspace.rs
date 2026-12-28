@@ -525,6 +525,50 @@ impl Workspace {
         }
     }
 
+    /// Every method that `symbol` overrides. An abstract module can itself override a
+    /// method of another module and leave the implementation to its own users.
+    fn overridden(&mut self, symbol: &Symbol) -> BTreeSet<Symbol> {
+        let mut found = BTreeSet::new();
+        let mut pending = vec![symbol.clone()];
+        while let Some((file, name)) = pending.pop() {
+            // Modules in installed packages aren't part of the workspace scan.
+            self.link(&file);
+            for module in self.document(&file).overrides(&name) {
+                let base = (module.to_owned(), name.clone());
+                if self
+                    .document(module)
+                    .declaration_site(&name)
+                    .is_some_and(|s| s.role == Role::Function)
+                    && found.insert(base.clone())
+                {
+                    pending.push(base);
+                }
+            }
+        }
+        found
+    }
+
+    /// Methods that override `query`, directly or through another abstract module.
+    fn overriding(&mut self, sources: &BTreeSet<String>, query: &Symbol) -> BTreeSet<Symbol> {
+        let mut found = BTreeSet::new();
+        for file in sources {
+            if self.document(file).overrides(&query.1).is_empty() {
+                continue;
+            }
+            let method = (file.clone(), query.1.clone());
+            let bases = self.overridden(&method);
+            if bases.contains(query) {
+                found.insert(method);
+                for base in bases {
+                    if self.overridden(&base).contains(query) {
+                        found.insert(base);
+                    }
+                }
+            }
+        }
+        found
+    }
+
     fn every(&mut self, uri: &str, pos: Position, search: Search) -> Vec<(String, Site)> {
         let doc = self.document(uri);
         let Some((origin, key)) = doc.symbol(pos) else {
@@ -547,6 +591,12 @@ impl Workspace {
             if search != Search::Exact {
                 self.related(file, &query, search, &mut symbols, &mut all);
             }
+        }
+        if search != Search::Exact {
+            symbols.extend(self.overriding(&sources, &query));
+        }
+        if search == Search::Usages {
+            symbols.extend(self.overridden(&query));
         }
         if search == Search::Implementations {
             for (file, key) in symbols {
