@@ -1,5 +1,6 @@
 //! Offline reference for Vyper v0.4.3. See vyper/builtins/functions.py,
 //! semantics/environment.py and semantics/types/primitives.py at that tag.
+//! Descriptions say so when something needs v0.5.
 //! Generic signatures summarize the compiler's argument-dependent types.
 
 use crate::hover::Documentation;
@@ -330,6 +331,9 @@ catalog! {
         "MIN_DECIMAL" => "Legacy constant. Use min_value(decimal).",
         "UNREACHABLE" => {
             "Marks an assertion or raise as unreachable. Failure executes the INVALID opcode."
+        },
+        "INF" => {
+            "Bound of a Bytes, String or DynArray without a maximum length, as in DynArray[uint256, INF]. Not allowed in storage. Requires Vyper 0.5 and the experimental-codegen pragma."
         }
 }
 
@@ -386,7 +390,7 @@ pub fn type_description(name: &str) -> Option<Documentation> {
         "String" => "String[N] stores text with a maximum encoded length of N bytes.",
         "Bytes" => "Bytes[N] stores a byte sequence of variable length up to N bytes.",
         "DynArray" => {
-            "DynArray[T, N] holds up to N elements of type T. Supports append, pop and len."
+            "DynArray[T, N] holds up to N elements of type T. Supports append, pop and len, and extend from Vyper 0.5."
         }
         "HashMap" => {
             "HashMap[K, V] maps keys of type K to values of type V. Unset keys read as the default value of V."

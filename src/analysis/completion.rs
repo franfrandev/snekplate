@@ -278,6 +278,7 @@ impl Document {
             "DynArray" => {
                 out.add("append", KindOf::METHOD, "append(value)");
                 out.add("pop", KindOf::METHOD, "pop()");
+                out.add("extend", KindOf::METHOD, "extend(values), Vyper 0.5");
                 return;
             }
             _ => {}
