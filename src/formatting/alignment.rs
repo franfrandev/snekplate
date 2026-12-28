@@ -61,10 +61,12 @@ fn comment(line: &Line, text: &str) -> Option<(Column, usize)> {
     }
     // Definition spacing may insert or remove blank lines before these headers.
     if line.indent == 0
-        && matches!(
-            first.text.as_str(),
-            "@" | "def" | "event" | "interface" | "enum" | "flag" | "struct"
-        )
+        && (first.text == "@"
+            || first.kind == Kind::Keyword
+                && matches!(
+                    first.text.as_str(),
+                    "def" | "event" | "error" | "interface" | "enum" | "flag" | "struct"
+                ))
     {
         return None;
     }

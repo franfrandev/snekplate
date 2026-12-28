@@ -26,7 +26,7 @@ It's alpha software: expect missing features and the occasional wrong result.
 
 Type `.` after a receiver such as `self`, `msg`, a struct variable, or an imported module to see its members. Type `@` to complete a decorator. You can also invoke your editor’s completion command while typing a name, type, keyword, or import path.
 
-Type `(` or `,` in an event or struct constructor to see unused keyword arguments in declaration order. For example, after `log IERC20.Transfer(sender=msg.sender, `, choose `receiver` to insert `receiver=`. Completion also offers named options for builtins such as `raw_call` and for external calls.
+Type `(` or `,` in an event, custom error, or struct constructor to see unused keyword arguments in declaration order. For example, after `log IERC20.Transfer(sender=msg.sender, `, choose `receiver` to insert `receiver=`. Completion also offers named options for builtins such as `raw_call` and for external calls.
 
 For example, in [scoreboard.vy](examples/multi_file/scoreboard.vy), try `bank.cr` to complete `bank.credit` or `other.sc` to complete the interface call. Suggestions use declared types and visible names, including unsaved edits. Snekplate doesn't infer arbitrary expression types or automatically add imports.
 
@@ -77,7 +77,7 @@ These style rules are off unless you set them:
 | `compact_power = true` | Write `10**18` instead of `10 ** 18` |
 | `indent_multiline_signatures = true` | Indent wrapped function parameters one extra level |
 | `space_after_pragma_hash = true` or `false` | Write `# pragma` or `#pragma` |
-| `top_level_blank_lines = 0` to `3` | Set the number of blank lines before top-level functions, events, structs, interfaces, flags, and enums |
+| `top_level_blank_lines = 0` to `3` | Set the number of blank lines before top-level functions, events, errors, structs, interfaces, flags, and enums |
 
 Blank lines, standalone comments, and skipped statements separate alignment groups. For example, `align_declarations` produces:
 

@@ -134,7 +134,7 @@ pub fn describe(lines: &Lines, decl: &Site) -> Documentation {
     let mut docs = tagged_comments(lines, start, end);
     if matches!(
         decl.role,
-        Role::Function | Role::Parameter | Role::Type | Role::Event
+        Role::Function | Role::Parameter | Role::Type | Role::Event | Role::Error
     ) {
         docs.extend(body_docs(lines, end, lines[start].indent));
     }

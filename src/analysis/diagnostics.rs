@@ -60,7 +60,7 @@ fn check_statement(s: &[Word<'_>], out: &mut Vec<Diagnostic>) -> Option<Range> {
     let declaration = s[0].token.kind == Kind::Keyword
         && matches!(
             first,
-            "def" | "struct" | "event" | "interface" | "flag" | "enum"
+            "def" | "struct" | "event" | "error" | "interface" | "flag" | "enum"
         );
     if declaration && !s.get(1).is_some_and(|w| w.token.kind == Kind::Name) {
         out.push(error(
@@ -250,7 +250,7 @@ impl Document {
                     && let Some((i, key, role, _)) = header(&s, owner)
                     && s[i].token.kind == Kind::Name
                 {
-                    if indent == 0 && matches!(role, Role::Type | Role::Event) {
+                    if indent == 0 && role.has_members() {
                         owner = name(&s, 1);
                     }
                     declare(&mut declarations, key, s[i], &mut out);
