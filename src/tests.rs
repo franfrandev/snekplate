@@ -373,6 +373,42 @@ def f(c: Coin):
     );
 }
 
+#[test]
+fn custom_errors_and_their_fields() {
+    check(
+        r#"
+error Denied:
+      ^ Denied decl
+    caller: address
+    ^ caller decl
+    error: uint256
+    ^ code decl
+error Paused: pass
+      ^ Paused decl
+def f(error: uint256):
+      ^ param decl
+    assert error > 1, Denied(caller=self, error=error)
+           ^ param read
+                      ^ Denied read
+                             ^ caller write
+                                          ^ code write
+                                                ^ param read
+    raise Paused()
+          ^ Paused read
+"#,
+    );
+    // On Vyper 0.4, `error` can name a top-level variable.
+    check(
+        r#"
+error: public(uint256)
+^ error decl
+def f():
+    self.error = 1
+         ^ error write
+"#,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Incremental edits
 // ---------------------------------------------------------------------------
@@ -1598,6 +1634,39 @@ fn event_keywords_follow_the_imported_declaration_and_unsaved_edits() {
 }
 
 #[test]
+fn completion_offers_custom_errors_and_their_fields() {
+    let mut ws = Workspace::default();
+    let main = project_uri("errors/main.vy");
+    ws.open(
+        project_uri("errors/lib.vy"),
+        Document::open("error Denied:\n    caller: address\n    code: uint256", 1),
+    );
+    let head = "import lib\nerror Zero:\n    a: uint256\n    b: uint256\nevent Sent: pass\n";
+    let mut offered = |marked: &str| {
+        let mut items = complete_in(&mut ws, &main, &format!("{head}{marked}"));
+        items.sort_by_key(|item| item["sortText"].as_str().unwrap().to_owned());
+        items
+            .iter()
+            .map(|item| item["label"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let raised = offered("def f():\n    raise $");
+    assert_eq!(raised[0], "Zero");
+    assert!(raised.contains(&"UNREACHABLE".to_owned()));
+    assert_eq!(offered("def f():\n    raise lib.D$"), ["Denied"]);
+    assert_eq!(offered("def f():\n    raise Zero($"), ["a", "b"]);
+    assert_eq!(
+        offered("def f():\n    raise lib.Denied(caller=self, $"),
+        ["code"]
+    );
+    assert_eq!(offered("def f():\n    assert x, Ze$"), ["Zero"]);
+    // An error is neither a type nor an event.
+    assert!(offered("def f(x: Ze$").is_empty());
+    assert!(offered("def f():\n    log Ze$").is_empty());
+    assert_eq!(offered("err$"), ["error"]);
+}
+
+#[test]
 fn keyword_completion_only_suggests_named_call_options() {
     assert_eq!(
         labels("def f(payload: uint256):\n    abi_encode(payl$)"),
@@ -2742,6 +2811,21 @@ fn string_diagnostics_track_incremental_lexing_and_utf16() {
     doc.change(vec![change(pos(2, 9), pos(2, 9), "\"\"\"")], 4)
         .unwrap();
     assert!(doc.diagnostics().is_empty());
+}
+
+#[test]
+fn diagnostics_check_custom_errors() {
+    let source = "error Denied:\n    a: uint256\n    a: bool\nerror Denied: pass\nerror Empty:\nerror\nerror NoColon\nerror: uint256\ndef f():\n    raise Denied(a=1)";
+    assert_eq!(
+        issues(source),
+        [
+            ("duplicate-declaration".into(), pos(2, 4)),
+            ("duplicate-declaration".into(), pos(3, 6)),
+            ("missing-body".into(), pos(4, 11)),
+            ("missing-name".into(), pos(5, 0)),
+            ("missing-colon".into(), pos(6, 6)),
+        ]
+    );
 }
 
 #[test]
