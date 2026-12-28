@@ -610,7 +610,8 @@ impl Workspace {
             return Err("Renaming a module means renaming its file".into());
         }
         let name = doc.word(range.start).ok_or("Nothing to rename here")?;
-        if reserved(name) {
+        // Vyper 0.4 contracts can declare INF, so let them rename it.
+        if name != "INF" && reserved(name) {
             return Err(format!("`{name}` is a reserved name"));
         }
         Ok(Some((range, name)))

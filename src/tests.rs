@@ -830,6 +830,36 @@ def f(n: uint256):
 }
 
 #[test]
+fn inf_is_a_builtin_unless_the_contract_declares_it() {
+    let source = "def f(xs: DynArray[uint256, INF]): ...";
+    let doc = Document::open(source, 1);
+    let inf = at(source, "$INF");
+    assert!(hover(&doc, inf).unwrap().contains("Requires Vyper 0.5"));
+    let token = semantic_tokens(&doc, source)
+        .into_iter()
+        .find(|(_, text, _, _)| *text == "INF")
+        .unwrap();
+    assert_eq!(token.2, "property");
+    assert_eq!(token.3, "defaultLibrary readonly static");
+    assert_eq!(labels("def f(xs: DynArray[uint256, IN$"), ["INF"]);
+
+    // Vyper 0.4 doesn't reserve the name.
+    let source = "INF: constant(uint256) = 10\ndef f(xs: DynArray[uint256, INF]): ...";
+    let uri = project_uri("inf.vy");
+    let mut ws = Workspace::default();
+    ws.open(uri.clone(), Document::open(source, 1));
+    let p = at(source, ", $INF");
+    let text = hover(ws.buffer(&uri).unwrap(), p).unwrap();
+    assert_eq!(text, "INF: constant(uint256) = 10");
+    let result = rename(&mut ws, &uri, p, "LIMIT").unwrap();
+    assert_eq!(edits(&result, &uri, "LIMIT"), [pos(0, 0), p]);
+    assert_eq!(
+        rename(&mut ws, &uri, at(source, "$f("), "INF").unwrap_err(),
+        "`INF` is a reserved name"
+    );
+}
+
+#[test]
 fn builtin_hover_yields_to_bindings_strings_and_comments() {
     let source = "\
 def f(msg: Foo, len: uint256):
@@ -1419,6 +1449,10 @@ def work(p: Pair, msg: Pair):
     assert_eq!(members("Coin(self).$"), ["supply"]);
     assert!(members("unknown.$").is_empty());
     assert!(members("unknown.msg.$").is_empty());
+    assert_eq!(
+        labels("def f(values: DynArray[uint256, 4]):\n    values.$"),
+        ["append", "extend", "pop"]
+    );
 }
 
 #[test]
