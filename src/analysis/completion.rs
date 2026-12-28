@@ -90,7 +90,7 @@ impl Suggestions {
         let kind = match b.role {
             Role::Variable | Role::Parameter => KindOf::VARIABLE,
             Role::Function => KindOf::FUNCTION,
-            Role::Type => KindOf::STRUCT,
+            Role::Type | Role::Error => KindOf::STRUCT,
             Role::Property => KindOf::FIELD,
             Role::Constant | Role::Immutable => KindOf::CONSTANT,
             Role::Member => KindOf::ENUM_MEMBER,
@@ -307,7 +307,11 @@ impl Document {
         else {
             return vec![];
         };
-        let first = before.first().map_or("", |t| t.text.as_str());
+        // Words such as `uses` only start a directive when they are keywords.
+        let first = before
+            .first()
+            .filter(|t| t.kind == Kind::Keyword)
+            .map_or("", |t| t.text.as_str());
         let last = before.last().map_or("", |t| t.text.as_str());
         if matches!(last, "(" | "," | "")
             && let Some(items) = kwargs::complete(self, &out, module)
@@ -368,6 +372,12 @@ impl Document {
                 && !self.modules.0.contains_key(&b.key)
             {
                 out.binding(&b.key, b);
+                if last == "raise"
+                    && b.role == Role::Error
+                    && let Some(item) = out.items.get_mut(&b.key)
+                {
+                    item.sort_text = Some(format!("0{}", b.key));
+                }
             }
         }
         if last == "log" {

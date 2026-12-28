@@ -373,9 +373,88 @@ def f(c: Coin):
     );
 }
 
+#[test]
+fn custom_errors_and_their_fields() {
+    check(
+        r#"
+error Denied:
+      ^ Denied decl
+    caller: address
+    ^ caller decl
+    error: uint256
+    ^ code decl
+error Paused: pass
+      ^ Paused decl
+def f(error: uint256):
+      ^ param decl
+    assert error > 1, Denied(caller=self, error=error)
+           ^ param read
+                      ^ Denied read
+                             ^ caller write
+                                          ^ code write
+                                                ^ param read
+    raise Paused()
+          ^ Paused read
+"#,
+    );
+    // On Vyper 0.4, `error` can name a top-level variable.
+    check(
+        r#"
+error: public(uint256)
+^ error decl
+def f():
+    self.error = 1
+         ^ error write
+"#,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Incremental edits
 // ---------------------------------------------------------------------------
+
+#[test]
+fn contextual_keywords_are_names_outside_top_level_declarations() {
+    let source = r#"
+struct Proof:
+    flag: bool
+    ^ field decl
+flag Side:
+^ none
+    flag
+    ^ member decl
+def flag(flag: bool) -> bool:
+    ^ function decl
+         ^ param decl
+    p: Proof = Proof(flag=flag)
+                     ^ field write
+                          ^ param read
+    return self.flag(p.flag)
+                ^ function read
+                       ^ field read
+def g(sides: Side[2]):
+    for flag: Side in sides:
+        ^ loop decl
+        assert flag == Side.flag
+               ^ loop read
+                            ^ member read
+"#;
+    check(source);
+    let source = annotated(source).text;
+    assert_eq!(issues(&source), []);
+
+    for word in ["exports", "implements", "initializes", "uses"] {
+        let source = source
+            .replace("flag Side", "enum Side")
+            .replace("flag", word);
+        let doc = Document::open(&source, 1);
+        for (usage, count) in [("(${}=", 3), ("return self.${}(", 2), ("Side.${}", 2)] {
+            let p = at(&source, &usage.replace("{}", word));
+            assert_eq!(doc.occurrences(p).len(), count, "{usage} for {word}");
+        }
+        assert_eq!(issues(&source), [], "{word}");
+    }
+}
 
 #[test]
 fn edits_rebind_only_what_they_affect() {
@@ -1325,6 +1404,26 @@ fn rename_follows_members_and_modules_across_files() {
 }
 
 #[test]
+fn rename_allows_contextual_keywords_where_vyper_does() {
+    let uri = project_uri("contextual.vy");
+    let source = "ok: bool\ndef f(uses: bool):\n    self.ok = uses";
+    let mut ws = Workspace::default();
+    ws.open(uri.clone(), Document::open(source, 1));
+    let p = at(source, "f($uses");
+    assert_eq!(
+        request(&mut ws, &uri, p, "prepareRename")["placeholder"],
+        "uses"
+    );
+    let result = rename(&mut ws, &uri, p, "flag").unwrap();
+    assert_eq!(edits(&result, &uri, "flag"), [p, at(source, "= $uses")]);
+    // `flag: bool` would start a flag declaration.
+    assert_eq!(
+        rename(&mut ws, &uri, at(source, "self.$ok"), "flag").unwrap_err(),
+        "`flag` is not a valid Vyper name"
+    );
+}
+
+#[test]
 fn rename_refuses_modules_builtins_and_invalid_names() {
     let main = project_uri("refuse/main.vy");
     let source = "import lib\nfee: uint256\n@deploy\ndef __init__():\n    self.fee = len(b\"\")\n    lib.work()";
@@ -1412,6 +1511,17 @@ def f(val_param: uint256):
         json!(lsp_types::CompletionItemKind::VARIABLE)
     );
     assert_eq!(items[0]["detail"], "uint256");
+}
+
+#[test]
+fn completion_treats_contextual_keywords_as_names() {
+    let found = labels("def f(flagged: bool, uses: bool):\n    uses = fl$");
+    assert!(found.contains(&"flagged".to_owned()), "{found:?}");
+    let source = "def f(uses: bool):\n    x: bool = us$";
+    let mut ws = Workspace::default();
+    let items = complete_in(&mut ws, &project_uri("contextual.vy"), source);
+    let item = items.iter().find(|item| item["label"] == "uses").unwrap();
+    assert_eq!(item["detail"], "bool");
 }
 
 #[test]
@@ -1633,6 +1743,39 @@ fn event_keywords_follow_the_imported_declaration_and_unsaved_edits() {
         .unwrap();
     let updated = request(&mut ws, &main, at(source, ", $"), "completion");
     assert_eq!(updated[0]["textEdit"]["newText"], "amount=");
+}
+
+#[test]
+fn completion_offers_custom_errors_and_their_fields() {
+    let mut ws = Workspace::default();
+    let main = project_uri("errors/main.vy");
+    ws.open(
+        project_uri("errors/lib.vy"),
+        Document::open("error Denied:\n    caller: address\n    code: uint256", 1),
+    );
+    let head = "import lib\nerror Zero:\n    a: uint256\n    b: uint256\nevent Sent: pass\n";
+    let mut offered = |marked: &str| {
+        let mut items = complete_in(&mut ws, &main, &format!("{head}{marked}"));
+        items.sort_by_key(|item| item["sortText"].as_str().unwrap().to_owned());
+        items
+            .iter()
+            .map(|item| item["label"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let raised = offered("def f():\n    raise $");
+    assert_eq!(raised[0], "Zero");
+    assert!(raised.contains(&"UNREACHABLE".to_owned()));
+    assert_eq!(offered("def f():\n    raise lib.D$"), ["Denied"]);
+    assert_eq!(offered("def f():\n    raise Zero($"), ["a", "b"]);
+    assert_eq!(
+        offered("def f():\n    raise lib.Denied(caller=self, $"),
+        ["code"]
+    );
+    assert_eq!(offered("def f():\n    assert x, Ze$"), ["Zero"]);
+    // An error is neither a type nor an event.
+    assert!(offered("def f(x: Ze$").is_empty());
+    assert!(offered("def f():\n    log Ze$").is_empty());
+    assert_eq!(offered("err$"), ["error"]);
 }
 
 #[test]
@@ -2047,6 +2190,14 @@ fn formatting_preserves_literals_operators_and_docstrings() {
   x **= 2
   return -x * ~y"##,
         json!({"tabSize":2,"insertSpaces":true}),
+    );
+}
+
+#[test]
+fn formatting_attaches_calls_and_indexes_to_contextual_keywords() {
+    check_format_default(
+        "def flag ( uses:bool[2] ) -> bool:\n    return self.flag (uses [0], - uses[1])",
+        "def flag(uses: bool[2]) -> bool:\n    return self.flag(uses[0], -uses[1])",
     );
 }
 
@@ -2772,6 +2923,14 @@ def empty():
 }
 
 #[test]
+fn contextual_keywords_still_need_a_name_at_the_top_level() {
+    assert_eq!(
+        issues("flag\ndef f():\n    flag: bool = True"),
+        [("missing-name".into(), Position::new(0, 0))]
+    );
+}
+
+#[test]
 fn string_diagnostics_track_incremental_lexing_and_utf16() {
     let mut doc = Document::open("def f():\n    return \"🐍\" + 'abc", 1);
     let diagnostics = doc.diagnostics();
@@ -2792,6 +2951,21 @@ fn string_diagnostics_track_incremental_lexing_and_utf16() {
     doc.change(vec![change(pos(2, 9), pos(2, 9), "\"\"\"")], 4)
         .unwrap();
     assert!(doc.diagnostics().is_empty());
+}
+
+#[test]
+fn diagnostics_check_custom_errors() {
+    let source = "error Denied:\n    a: uint256\n    a: bool\nerror Denied: pass\nerror Empty:\nerror\nerror NoColon\nerror: uint256\ndef f():\n    raise Denied(a=1)";
+    assert_eq!(
+        issues(source),
+        [
+            ("duplicate-declaration".into(), pos(2, 4)),
+            ("duplicate-declaration".into(), pos(3, 6)),
+            ("missing-body".into(), pos(4, 11)),
+            ("missing-name".into(), pos(5, 0)),
+            ("missing-colon".into(), pos(6, 6)),
+        ]
+    );
 }
 
 #[test]
