@@ -24,9 +24,9 @@ It's alpha software: expect missing features and the occasional wrong result.
 
 ## Completion
 
-Type `.` after a receiver such as `self`, `msg`, a struct variable, or an imported module to see its members. Type `@` to complete a decorator. You can also invoke your editor’s completion command while typing a name, type, keyword, or import path.
+Type `.` after a receiver such as `self`, `msg`, a struct variable, or an imported module to see its members. Type `@` to complete a decorator, and `@override(` to choose the module whose abstract method you’re implementing. You can also invoke your editor’s completion command while typing a name, type, keyword, or import path.
 
-Type `(` or `,` in an event or struct constructor to see unused keyword arguments in declaration order. For example, after `log IERC20.Transfer(sender=msg.sender, `, choose `receiver` to insert `receiver=`. Completion also offers named options for builtins such as `raw_call` and for external calls.
+Type `(` or `,` in an event, custom error, or struct constructor to see unused keyword arguments in declaration order. For example, after `log IERC20.Transfer(sender=msg.sender, `, choose `receiver` to insert `receiver=`. Completion also offers named options for builtins such as `raw_call` and for external calls.
 
 For example, in [scoreboard.vy](examples/multi_file/scoreboard.vy), try `bank.cr` to complete `bank.credit` or `other.sc` to complete the interface call. Suggestions use declared types and visible names, including unsaved edits. Snekplate doesn't infer arbitrary expression types or automatically add imports.
 
@@ -101,7 +101,11 @@ Open [examples/multi_file](examples/multi_file) as a project and start in [score
 - In `ahead_of`, use **Go to definition** on `other.score(player)` to open [IScoreboard.vyi](examples/multi_file/interfaces/IScoreboard.vyi). **Go to implementation** on the same method jumps to `def score` in the scoreboard.
 - Run **Find Usages** on the scoreboard’s `score` function to see calls through `IScoreboard`. On the interface name itself, **Go to implementation** finds the contracts’ `implements` clauses.
 
-Snekplate follows explicit `implements` clauses for imported and inline interfaces. It matches members by name, including public getters and directly exported module functions. It doesn't validate signatures or infer which contract a call reaches at runtime. Rename stays scoped to the selected declaration and its direct references.
+Snekplate follows explicit `implements` clauses for imported and inline interfaces. It matches members by name, including public getters and directly exported module functions.
+
+Vyper 0.5's abstract methods work the same way. **Go to implementation** on an `@abstract` method lists the methods marked `@override` for its module, and **Find references** on either one includes calls through the other.
+
+It doesn't validate signatures or infer which contract a call reaches at runtime. Rename stays scoped to the selected declaration and its direct references.
 
 Snekplate resolves `import` and `from ... import` relative to the importing file, then searches the editor's workspace folders for absolute imports. Leading dots such as `from ..lib import ledger` select a relative path. In each directory, `.vy` takes precedence over `.vyi`. Unsaved buffers override the corresponding files on disk.
 

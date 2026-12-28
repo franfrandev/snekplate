@@ -81,16 +81,25 @@ macro_rules! keywords {
 }
 
 keywords! {
-        "def" | "struct" | "event" | "interface" | "flag" | "enum" | "if" | "elif" | "else"
+        "def" | "struct" | "event" | "error" | "interface" | "flag" | "enum" | "if" | "elif" | "else"
         | "for" | "in" | "return" | "log" | "assert" | "raise" | "break" | "continue" | "pass"
         | "and" | "or" | "not" | "True" | "False" | "import" | "from" | "as" | "extcall"
         | "staticcall" | "implements" | "initializes" | "uses" | "exports" | "self" | "public"
         | "immutable" | "constant" | "transient" | "indexed"
 }
 
-fn classify(s: &str) -> Kind {
+/// Vyper reserves these words only where they start a top-level line. Elsewhere they are
+/// ordinary names.
+fn is_contextual(s: &str) -> bool {
+    matches!(
+        s,
+        "error" | "flag" | "implements" | "initializes" | "uses" | "exports"
+    )
+}
+
+fn classify(s: &str, top_level: bool) -> Kind {
     match s {
-        _ if is_keyword(s) => Kind::Keyword,
+        _ if is_keyword(s) && (top_level || !is_contextual(s)) => Kind::Keyword,
         "bool" | "address" | "decimal" | "Bytes" | "String" | "DynArray" | "HashMap" => {
             Kind::Builtin
         }
@@ -167,7 +176,9 @@ fn lex(raw: &str, before: State) -> Line {
             } else if matches!(word, "b" | "x") && rest.starts_with(['\'', '"']) {
                 Kind::String
             } else {
-                classify(word)
+                // Before Vyper 0.5 added errors, `error: uint256` declared a variable.
+                let variable = word == "error" && rest.trim_start().starts_with(':');
+                classify(word, tokens.is_empty() && indent == 0 && !variable)
             };
         } else {
             // A new top-level declaration recovers from an unclosed expression.

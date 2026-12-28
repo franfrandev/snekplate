@@ -8,6 +8,7 @@ use lsp_types::{
     CompletionItem, CompletionItemKind as KindOf, CompletionTextEdit, Position, Range, TextEdit,
 };
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 struct Suggestions {
     prefix: String,
@@ -90,7 +91,7 @@ impl Suggestions {
         let kind = match b.role {
             Role::Variable | Role::Parameter => KindOf::VARIABLE,
             Role::Function => KindOf::FUNCTION,
-            Role::Type => KindOf::STRUCT,
+            Role::Type | Role::Error => KindOf::STRUCT,
             Role::Property => KindOf::FIELD,
             Role::Constant | Role::Immutable => KindOf::CONSTANT,
             Role::Member => KindOf::ENUM_MEMBER,
@@ -308,8 +309,23 @@ impl Document {
         else {
             return vec![];
         };
-        let first = before.first().map_or("", |t| t.text.as_str());
+        // Words such as `uses` only start a directive when they are keywords.
+        let first = before
+            .first()
+            .filter(|t| t.kind == Kind::Keyword)
+            .map_or("", |t| t.text.as_str());
         let last = before.last().map_or("", |t| t.text.as_str());
+        if let [at, decorator, open, ..] = before
+            && at.text == "@"
+            && decorator.text == "override"
+            && open.text == "("
+        {
+            // It takes one argument, the module that declares the abstract method.
+            if last == "(" {
+                self.overridable(pos.line, &mut out);
+            }
+            return out.items.into_values().collect();
+        }
         if matches!(last, "(" | "," | "")
             && let Some(items) = kwargs::complete(self, &out, module)
         {
@@ -334,6 +350,33 @@ impl Document {
             }
         }
         out.items.into_values().collect()
+    }
+
+    /// Offer imported modules, except those named by the method's other decorators.
+    fn overridable(&self, line: u32, out: &mut Suggestions) {
+        let line = line as usize;
+        let decorators = |l: &&Arc<Line>| {
+            l.tokens
+                .first()
+                .is_none_or(|t| t.text == "@" || t.kind == Kind::Comment)
+        };
+        let above = self.lines[..line].iter().rev().take_while(decorators);
+        let below = self.lines[line + 1..].iter().take_while(decorators);
+        let used: Vec<_> = above
+            .chain(below)
+            .filter(|l| l.tokens.get(1).is_some_and(|t| t.text == "override"))
+            .filter_map(|l| l.tokens.get(3))
+            .map(|t| t.text.as_str())
+            .collect();
+        for (alias, module) in &self.modules.0 {
+            // Interfaces can't declare abstract methods.
+            if module.as_ref().is_some_and(|m| m.uri.ends_with(".vy"))
+                && !self.globals.0.contains_key(alias)
+                && !used.contains(&alias.as_str())
+            {
+                out.add(alias, KindOf::MODULE, "Imported module");
+            }
+        }
     }
 
     fn item_at(&self, mut line: u32) -> Option<(&Item, u32)> {
@@ -369,6 +412,12 @@ impl Document {
                 && !self.modules.0.contains_key(&b.key)
             {
                 out.binding(&b.key, b);
+                if last == "raise"
+                    && b.role == Role::Error
+                    && let Some(item) = out.items.get_mut(&b.key)
+                {
+                    item.sort_text = Some(format!("0{}", b.key));
+                }
             }
         }
         if last == "log" {

@@ -4,6 +4,7 @@ mod compiler;
 mod formatting;
 mod hover;
 mod libraries;
+mod pragma;
 mod progress;
 mod syntax;
 mod workspace;

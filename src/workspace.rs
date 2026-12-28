@@ -4,6 +4,7 @@ use crate::analysis::{Access, Document, Import, Modules, Role, Site};
 use crate::builtins;
 use crate::formatting;
 use crate::libraries::{Environment, Libraries};
+use crate::pragma;
 use crate::syntax::{self, Kind};
 pub use checks::Check;
 use lsp_types::{CompletionItem, FormattingOptions, Hover, MarkupKind, Position, Range, TextEdit};
@@ -316,8 +317,12 @@ impl Workspace {
             }
             candidates.into_iter().collect()
         };
-        self.document(uri)
-            .complete(pos, arguments_only, |target| self.document(target), imports)
+        let doc = self.document(uri);
+        let installed = || self.libraries.vyper_version();
+        if let Some(items) = pragma::complete(doc.lines(), pos, uri.ends_with(".vyi"), installed) {
+            return items;
+        }
+        doc.complete(pos, arguments_only, |target| self.document(target), imports)
     }
 
     // Only borrow the target's own declarations, never its imports. Cycles need no recursion.
@@ -525,6 +530,50 @@ impl Workspace {
         }
     }
 
+    /// Every method that `symbol` overrides. An abstract module can itself override a
+    /// method of another module and leave the implementation to its own users.
+    fn overridden(&mut self, symbol: &Symbol) -> BTreeSet<Symbol> {
+        let mut found = BTreeSet::new();
+        let mut pending = vec![symbol.clone()];
+        while let Some((file, name)) = pending.pop() {
+            // Modules in installed packages aren't part of the workspace scan.
+            self.link(&file);
+            for module in self.document(&file).overrides(&name) {
+                let base = (module.to_owned(), name.clone());
+                if self
+                    .document(module)
+                    .declaration_site(&name)
+                    .is_some_and(|s| s.role == Role::Function)
+                    && found.insert(base.clone())
+                {
+                    pending.push(base);
+                }
+            }
+        }
+        found
+    }
+
+    /// Methods that override `query`, directly or through another abstract module.
+    fn overriding(&mut self, sources: &BTreeSet<String>, query: &Symbol) -> BTreeSet<Symbol> {
+        let mut found = BTreeSet::new();
+        for file in sources {
+            if self.document(file).overrides(&query.1).is_empty() {
+                continue;
+            }
+            let method = (file.clone(), query.1.clone());
+            let bases = self.overridden(&method);
+            if bases.contains(query) {
+                found.insert(method);
+                for base in bases {
+                    if self.overridden(&base).contains(query) {
+                        found.insert(base);
+                    }
+                }
+            }
+        }
+        found
+    }
+
     fn every(&mut self, uri: &str, pos: Position, search: Search) -> Vec<(String, Site)> {
         let doc = self.document(uri);
         let Some((origin, key)) = doc.symbol(pos) else {
@@ -547,6 +596,12 @@ impl Workspace {
             if search != Search::Exact {
                 self.related(file, &query, search, &mut symbols, &mut all);
             }
+        }
+        if search != Search::Exact {
+            symbols.extend(self.overriding(&sources, &query));
+        }
+        if search == Search::Usages {
+            symbols.extend(self.overridden(&query));
         }
         if search == Search::Implementations {
             for (file, key) in symbols {
@@ -622,7 +677,10 @@ impl Workspace {
             return Err("Nothing to rename here".into());
         };
         if old != name {
-            if !identifier(name) {
+            let top_level = self
+                .declaration(uri, pos)
+                .is_some_and(|(_, range)| range.start.character == 0);
+            if !identifier(name, top_level) {
                 return Err(format!("`{name}` is not a valid Vyper name"));
             }
             if reserved(name) {
@@ -659,13 +717,19 @@ impl Workspace {
     }
 }
 
-fn identifier(name: &str) -> bool {
+/// Some names are only keywords at the start of a top-level line.
+fn identifier(name: &str, top_level: bool) -> bool {
+    let line = if top_level {
+        name.to_owned()
+    } else {
+        format!(" {name}")
+    };
     let mut chars = name.chars();
     chars
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && matches!(&syntax::parse(name)[0].tokens[..], [t] if t.kind == Kind::Name)
+        && matches!(&syntax::parse(&line)[0].tokens[..], [t] if t.kind == Kind::Name)
 }
 
 /// Dunder methods and builtin names cannot be declared, so they cannot be rename targets.
