@@ -2369,8 +2369,6 @@ def balance(
     owner: address
 ) -> uint256:
     ...
-error Denied:
-    who: address
 interface TokenInfo:
     def get() -> uint256: view
     def name() -> String[10]: view"#,
@@ -2392,10 +2390,6 @@ def balance(
     owner: address
 ) -> uint256:
     ...
-
-
-error Denied:
-    who: address
 
 
 interface TokenInfo:

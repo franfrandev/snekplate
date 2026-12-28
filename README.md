@@ -77,7 +77,7 @@ These style rules are off unless you set them:
 | `compact_power = true` | Write `10**18` instead of `10 ** 18` |
 | `indent_multiline_signatures = true` | Indent wrapped function parameters one extra level |
 | `space_after_pragma_hash = true` or `false` | Write `# pragma` or `#pragma` |
-| `top_level_blank_lines = 0` to `3` | Set the number of blank lines before top-level functions, events, errors, structs, interfaces, flags, and enums |
+| `top_level_blank_lines = 0` to `3` | Set the number of blank lines before top-level functions, events, structs, interfaces, flags, and enums |
 
 Blank lines, standalone comments, and skipped statements separate alignment groups. For example, `align_declarations` produces:
 

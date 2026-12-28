@@ -30,7 +30,7 @@ fn definition(lines: &Lines, start: usize, end: usize) -> bool {
             }
             false
         }
-        "event" | "error" | "struct" | "interface" | "flag" | "enum" => {
+        "event" | "struct" | "interface" | "flag" | "enum" => {
             tokens.next().is_some_and(|t| t.text == ":")
         }
         _ => false,
