@@ -24,7 +24,7 @@ It's alpha software: expect missing features and the occasional wrong result.
 
 ## Completion
 
-Type `.` after a receiver such as `self`, `msg`, a struct variable, or an imported module to see its members. Type `@` to complete a decorator. You can also invoke your editor’s completion command while typing a name, type, keyword, or import path.
+Type `.` after a receiver such as `self`, `msg`, a struct variable, or an imported module to see its members. Type `@` to complete a decorator, and `@override(` to choose the module whose abstract method you’re implementing. You can also invoke your editor’s completion command while typing a name, type, keyword, or import path.
 
 Type `(` or `,` in an event, custom error, or struct constructor to see unused keyword arguments in declaration order. For example, after `log IERC20.Transfer(sender=msg.sender, `, choose `receiver` to insert `receiver=`. Completion also offers named options for builtins such as `raw_call` and for external calls.
 

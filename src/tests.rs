@@ -909,6 +909,16 @@ def f(n: uint256):
 }
 
 #[test]
+fn hover_explains_abstract_methods_and_overrides() {
+    let source = "import base\n@abstract\n@override(base)\ndef hook(): ...";
+    let doc = Document::open(source, 1);
+    for pattern in ["@$abstract", "@$override"] {
+        let text = hover(&doc, at(source, pattern)).unwrap();
+        assert!(text.contains("Requires Vyper 0.5"), "{text}");
+    }
+}
+
+#[test]
 fn builtin_hover_yields_to_bindings_strings_and_comments() {
     let source = "\
 def f(msg: Foo, len: uint256):
@@ -1556,6 +1566,8 @@ def work(p: Pair, msg: Pair):
 #[test]
 fn completion_handles_decorators_types_keywords_and_builtins() {
     assert_eq!(labels("@ext$"), ["external"]);
+    assert_eq!(labels("@abs$"), ["abstract"]);
+    assert_eq!(labels("@over$"), ["override"]);
     assert_eq!(labels("from . im$"), ["import"]);
     assert_eq!(
         labels("event Paid:\n    value: uint256\ndef f():\n    log $"),
@@ -1870,6 +1882,47 @@ fn completion_follows_imports_and_unsaved_module_edits() {
         ),
         ["amount"]
     );
+}
+
+#[test]
+fn completion_offers_modules_to_override() {
+    let mut ws = Workspace::default();
+    for file in ["token.vy", "fees.vy", "IToken.vyi"] {
+        ws.open(project_uri(file), Document::open("def hook(): ...", 1));
+    }
+    let main = project_uri("main.vy");
+    let imports = "import token\nimport fees as f\nimport IToken\nimport missing\nfee: uint256\n";
+    // Typing `(` or `,` triggers completion for arguments only.
+    let mut offered = |marked: &str| {
+        let results = ["", "("].map(|trigger| {
+            let (left, right) = marked.split_once('$').unwrap();
+            let source = format!("{imports}{left}{right}");
+            ws.open(main.clone(), Document::open(&source, 1));
+            let p = position(&source, imports.len() + left.len());
+            let params = json!({"textDocument":{"uri":main}, "position":p, "context":{"triggerCharacter":trigger}});
+            let items = query(&mut ws, "textDocument/completion", &params, &MarkupKind::PlainText);
+            let items = items.unwrap();
+            let labels = items.as_array().unwrap().iter();
+            labels
+                .map(|item| item["label"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(results[0], results[1], "{marked}");
+        results[0].clone()
+    };
+    assert_eq!(offered("@override($"), ["f", "token"]);
+    assert_eq!(offered("@override(to$k)\ndef hook(): ..."), ["token"]);
+    // Each decorator of a method names another module.
+    for marked in [
+        "@override(token)\n@internal\n@override($)\ndef hook(): ...",
+        "@override($)\n# both\n@override(token)\ndef hook(): ...",
+        "@override(f)\ndef other(): ...\n@override(token)\n@override($",
+    ] {
+        assert_eq!(offered(marked), ["f"], "{marked}");
+    }
+    assert!(offered("@override(token$, ").contains(&"token".to_owned()));
+    assert!(offered("@override(token, $").is_empty());
+    assert!(offered("@override(token)$").is_empty());
 }
 
 // ---------------------------------------------------------------------------
