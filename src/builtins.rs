@@ -432,6 +432,24 @@ pub fn decorator(name: &str) -> Option<Documentation> {
     ))
 }
 
+pub fn pragma(name: &str) -> Option<Text> {
+    pragma_docs(name)
+}
+
+catalog! {
+    PRAGMAS, pragma_docs, Text;
+        "version" => "Compiler versions that accept this file. 0.4.3 means exactly that version, ^0.4.3 also allows later 0.4 releases.",
+        "optimize" => "Optimizes the bytecode for gas or codesize, or not at all.",
+        "evm-version" => "EVM version to generate code for. The target chain must support it.",
+        "nonreentrancy" => {
+            "Set to on to guard every external function and public getter with the reentrancy lock, except those marked reentrant."
+        },
+        "enable-decimals" => "Allows the decimal type.",
+        "experimental-codegen" | "venom-experimental" => {
+            "Compiles with the experimental Venom pipeline."
+        },
+}
+
 catalog! {
     DECORATORS, decorator_docs, Text;
         "external" => "Exposes a function through the contract ABI.",
@@ -450,4 +468,10 @@ catalog! {
             "Returns Bytes directly without ABI encoding. Only available on external functions returning Bytes[N]."
         },
         "reentrant" => "Opts out of the default guard enabled by the nonreentrancy pragma.",
+        "abstract" => {
+            "Declares an internal method without a body, written as `...`. A contract that initializes the module implements it with @override. Requires Vyper 0.5."
+        },
+        "override" => {
+            "Use as @override(module). Implements an abstract method of an initialized module. Repeat it to override the same method in several modules. Requires Vyper 0.5."
+        },
 }
