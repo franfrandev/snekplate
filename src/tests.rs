@@ -378,6 +378,49 @@ def f(c: Coin):
 // ---------------------------------------------------------------------------
 
 #[test]
+fn contextual_keywords_are_names_outside_top_level_declarations() {
+    let source = r#"
+struct Proof:
+    flag: bool
+    ^ field decl
+flag Side:
+^ none
+    flag
+    ^ member decl
+def flag(flag: bool) -> bool:
+    ^ function decl
+         ^ param decl
+    p: Proof = Proof(flag=flag)
+                     ^ field write
+                          ^ param read
+    return self.flag(p.flag)
+                ^ function read
+                       ^ field read
+def g(sides: Side[2]):
+    for flag: Side in sides:
+        ^ loop decl
+        assert flag == Side.flag
+               ^ loop read
+                            ^ member read
+"#;
+    check(source);
+    let source = annotated(source).text;
+    assert_eq!(issues(&source), []);
+
+    for word in ["exports", "implements", "initializes", "uses"] {
+        let source = source
+            .replace("flag Side", "enum Side")
+            .replace("flag", word);
+        let doc = Document::open(&source, 1);
+        for (usage, count) in [("(${}=", 3), ("return self.${}(", 2), ("Side.${}", 2)] {
+            let p = at(&source, &usage.replace("{}", word));
+            assert_eq!(doc.occurrences(p).len(), count, "{usage} for {word}");
+        }
+        assert_eq!(issues(&source), [], "{word}");
+    }
+}
+
+#[test]
 fn edits_rebind_only_what_they_affect() {
     let mut buffer =
         Buffer::open("X: constant(uint256) = 1\ndef a():\n    return X\ndef b():\n    return X");
@@ -1303,6 +1346,26 @@ fn rename_follows_members_and_modules_across_files() {
 }
 
 #[test]
+fn rename_allows_contextual_keywords_where_vyper_does() {
+    let uri = project_uri("contextual.vy");
+    let source = "ok: bool\ndef f(uses: bool):\n    self.ok = uses";
+    let mut ws = Workspace::default();
+    ws.open(uri.clone(), Document::open(source, 1));
+    let p = at(source, "f($uses");
+    assert_eq!(
+        request(&mut ws, &uri, p, "prepareRename")["placeholder"],
+        "uses"
+    );
+    let result = rename(&mut ws, &uri, p, "flag").unwrap();
+    assert_eq!(edits(&result, &uri, "flag"), [p, at(source, "= $uses")]);
+    // `flag: bool` would start a flag declaration.
+    assert_eq!(
+        rename(&mut ws, &uri, at(source, "self.$ok"), "flag").unwrap_err(),
+        "`flag` is not a valid Vyper name"
+    );
+}
+
+#[test]
 fn rename_refuses_modules_builtins_and_invalid_names() {
     let main = project_uri("refuse/main.vy");
     let source = "import lib\nfee: uint256\n@deploy\ndef __init__():\n    self.fee = len(b\"\")\n    lib.work()";
@@ -1390,6 +1453,17 @@ def f(val_param: uint256):
         json!(lsp_types::CompletionItemKind::VARIABLE)
     );
     assert_eq!(items[0]["detail"], "uint256");
+}
+
+#[test]
+fn completion_treats_contextual_keywords_as_names() {
+    let found = labels("def f(flagged: bool, uses: bool):\n    uses = fl$");
+    assert!(found.contains(&"flagged".to_owned()), "{found:?}");
+    let source = "def f(uses: bool):\n    x: bool = us$";
+    let mut ws = Workspace::default();
+    let items = complete_in(&mut ws, &project_uri("contextual.vy"), source);
+    let item = items.iter().find(|item| item["label"] == "uses").unwrap();
+    assert_eq!(item["detail"], "bool");
 }
 
 #[test]
@@ -1935,6 +2009,14 @@ fn formatting_preserves_literals_operators_and_docstrings() {
   x **= 2
   return -x * ~y"##,
         json!({"tabSize":2,"insertSpaces":true}),
+    );
+}
+
+#[test]
+fn formatting_attaches_calls_and_indexes_to_contextual_keywords() {
+    check_format_default(
+        "def flag ( uses:bool[2] ) -> bool:\n    return self.flag (uses [0], - uses[1])",
+        "def flag(uses: bool[2]) -> bool:\n    return self.flag(uses[0], -uses[1])",
     );
 }
 
@@ -2629,6 +2711,14 @@ def empty():
     return self.balance  # self.unknown
 "#;
     assert_eq!(issues(quoted), []);
+}
+
+#[test]
+fn contextual_keywords_still_need_a_name_at_the_top_level() {
+    assert_eq!(
+        issues("flag\ndef f():\n    flag: bool = True"),
+        [("missing-name".into(), Position::new(0, 0))]
+    );
 }
 
 #[test]
