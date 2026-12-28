@@ -88,9 +88,18 @@ keywords! {
         | "immutable" | "constant" | "transient" | "indexed"
 }
 
-fn classify(s: &str) -> Kind {
+/// Vyper reserves these words only where they start a top-level line. Elsewhere they are
+/// ordinary names.
+fn is_contextual(s: &str) -> bool {
+    matches!(
+        s,
+        "flag" | "implements" | "initializes" | "uses" | "exports"
+    )
+}
+
+fn classify(s: &str, top_level: bool) -> Kind {
     match s {
-        _ if is_keyword(s) => Kind::Keyword,
+        _ if is_keyword(s) && (top_level || !is_contextual(s)) => Kind::Keyword,
         "bool" | "address" | "decimal" | "Bytes" | "String" | "DynArray" | "HashMap" => {
             Kind::Builtin
         }
@@ -167,7 +176,7 @@ fn lex(raw: &str, before: State) -> Line {
             } else if matches!(word, "b" | "x") && rest.starts_with(['\'', '"']) {
                 Kind::String
             } else {
-                classify(word)
+                classify(word, tokens.is_empty() && indent == 0)
             };
         } else {
             // A new top-level declaration recovers from an unclosed expression.

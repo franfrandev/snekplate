@@ -287,16 +287,20 @@ fn header(s: &[Word<'_>], owner: &str) -> Option<(usize, String, Role, String)> 
             Role::Function,
             "",
         ),
-        "struct" | "flag" | "enum" | "interface" | "event" if !second.is_empty() => (
-            1,
-            second.into(),
-            if first == "event" {
-                Role::Event
-            } else {
-                Role::Type
-            },
-            second,
-        ),
+        "struct" | "flag" | "enum" | "interface" | "event"
+            if s[0].token.kind == Kind::Keyword && !second.is_empty() =>
+        {
+            (
+                1,
+                second.into(),
+                if first == "event" {
+                    Role::Event
+                } else {
+                    Role::Type
+                },
+                second,
+            )
+        }
         _ if s[0].token.kind == Kind::Name
             && (second == ":" || (!owner.is_empty() && second.is_empty())) =>
         {

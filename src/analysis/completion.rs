@@ -307,7 +307,11 @@ impl Document {
         else {
             return vec![];
         };
-        let first = before.first().map_or("", |t| t.text.as_str());
+        // Words such as `uses` only start a directive when they are keywords.
+        let first = before
+            .first()
+            .filter(|t| t.kind == Kind::Keyword)
+            .map_or("", |t| t.text.as_str());
         let last = before.last().map_or("", |t| t.text.as_str());
         if matches!(last, "(" | "," | "")
             && let Some(items) = kwargs::complete(self, &out, module)

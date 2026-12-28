@@ -621,7 +621,10 @@ impl Workspace {
             return Err("Nothing to rename here".into());
         };
         if old != name {
-            if !identifier(name) {
+            let top_level = self
+                .declaration(uri, pos)
+                .is_some_and(|(_, range)| range.start.character == 0);
+            if !identifier(name, top_level) {
                 return Err(format!("`{name}` is not a valid Vyper name"));
             }
             if reserved(name) {
@@ -658,13 +661,19 @@ impl Workspace {
     }
 }
 
-fn identifier(name: &str) -> bool {
+/// Some names are only keywords at the start of a top-level line.
+fn identifier(name: &str, top_level: bool) -> bool {
+    let line = if top_level {
+        name.to_owned()
+    } else {
+        format!(" {name}")
+    };
     let mut chars = name.chars();
     chars
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && matches!(&syntax::parse(name)[0].tokens[..], [t] if t.kind == Kind::Name)
+        && matches!(&syntax::parse(&line)[0].tokens[..], [t] if t.kind == Kind::Name)
 }
 
 /// Dunder methods and builtin names cannot be declared, so they cannot be rename targets.

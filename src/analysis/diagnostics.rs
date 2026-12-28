@@ -57,10 +57,11 @@ fn check_statement(s: &[Word<'_>], out: &mut Vec<Diagnostic>) -> Option<Range> {
     }
     let first = name(s, 0);
     let last = s.last().unwrap();
-    let declaration = matches!(
-        first,
-        "def" | "struct" | "event" | "interface" | "flag" | "enum"
-    );
+    let declaration = s[0].token.kind == Kind::Keyword
+        && matches!(
+            first,
+            "def" | "struct" | "event" | "interface" | "flag" | "enum"
+        );
     if declaration && !s.get(1).is_some_and(|w| w.token.kind == Kind::Name) {
         out.push(error(
             s[0].span(),
