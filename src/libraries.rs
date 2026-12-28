@@ -65,6 +65,21 @@ impl Libraries {
         libraries
     }
 
+    /// The version of the Vyper package that provides the standard library, from the
+    /// `vyper-0.4.3.dist-info` folder installers write next to it.
+    pub fn vyper_version(&self) -> Option<String> {
+        let packages = self.stdlib.as_ref()?.ancestors().nth(3)?;
+        fs::read_dir(packages).ok()?.flatten().find_map(|entry| {
+            let name = entry.file_name();
+            let version = name
+                .to_str()?
+                .strip_prefix("vyper-")?
+                .strip_suffix(".dist-info")?;
+            // Development builds append a commit, which a version pragma can't match.
+            Some(version.split('+').next()?.to_owned())
+        })
+    }
+
     fn push(&mut self, dir: PathBuf, external: bool) {
         if dir.is_dir() && !self.paths.contains(&dir) {
             if external {

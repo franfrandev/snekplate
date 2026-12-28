@@ -5,6 +5,7 @@ mod completion;
 mod diagnostics;
 
 use crate::builtins::{self, Builtin};
+use crate::pragma;
 use crate::syntax::{self, Kind, Line, Lines, Token};
 use lsp_types::{Position, Range};
 use std::{
@@ -892,6 +893,10 @@ impl Document {
             }
             Kind::Builtin => builtins::type_description(name)?,
             Kind::Decorator => builtins::decorator(name)?,
+            Kind::Comment => {
+                let (value, range) = pragma::hover(token, p)?;
+                return Some(value.render(kind, range));
+            }
             _ => return None,
         };
         Some(value.render(kind, token.range(p.line)))

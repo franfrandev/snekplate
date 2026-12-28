@@ -863,6 +863,28 @@ def k():
 }
 
 #[test]
+fn hover_explains_pragmas() {
+    let source = "# 🐍\n#  pragma  optimize codesize\n# @version 0.4.3\n#pragma venom-experimental\n# optimize later\n#pragma unknown";
+    let doc = Document::open(source, 1);
+    let hover_on = |pattern| hover(&doc, at(source, pattern));
+    let text = hover_on("pragma  opti$mize").unwrap();
+    assert!(
+        text.starts_with("Vyper builtin pragma\n#pragma optimize\n\n"),
+        "{text}"
+    );
+    assert!(hover_on("$@version").unwrap().contains("exactly"));
+    assert!(hover_on("$venom-exp").unwrap().contains("Venom"));
+    for pattern in ["$pragma  opti", "$codesize", "$optimize later", "$unknown"] {
+        assert_eq!(hover_on(pattern), None, "{pattern}");
+    }
+    let range = doc
+        .hover(at(source, "  $optimize"), &MarkupKind::PlainText)
+        .and_then(|h| h.range)
+        .unwrap();
+    assert_eq!(range, Range::new(pos(1, 11), pos(1, 19)));
+}
+
+#[test]
 fn markdown_hover_escapes_docs_and_fences_code() {
     let source = "\
 def f():
@@ -1443,6 +1465,96 @@ fn completion_handles_decorators_types_keywords_and_builtins() {
     assert!(labels("def f():\n    # msg.$").is_empty());
     assert!(labels("def f():\n    x = \"msg.$\"").is_empty());
     assert!(labels("def f():\n    \"\"\"docs\n$\n    \"\"\"").is_empty());
+}
+
+/// The labels offered at `$`, and the first line after accepting the first one.
+fn accept(uri: &str, marked: &str) -> (Vec<String>, String) {
+    let items = complete_in(&mut Workspace::default(), uri, marked);
+    let labels = items
+        .iter()
+        .map(|item| item["label"].as_str().unwrap().to_owned())
+        .collect();
+    let mut lines = syntax::parse(&marked.replacen('$', "", 1));
+    if let Some(item) = items.first() {
+        let edit: lsp_types::TextEdit = serde_json::from_value(item["textEdit"].clone()).unwrap();
+        syntax::edit(&mut lines, edit.range, &edit.new_text).unwrap();
+    }
+    (labels, lines[0].raw.clone())
+}
+
+#[test]
+fn completion_offers_pragmas_and_keeps_the_comment_style() {
+    let names = [
+        "version",
+        "optimize",
+        "evm-version",
+        "nonreentrancy",
+        "enable-decimals",
+        "experimental-codegen",
+    ];
+    let full = names.map(|name| format!("pragma {name}"));
+    let uri = "untitled:contract";
+    for marked in ["#$", "# $", "#prag$", "# pragma$", "    # pr$\nx: uint256"] {
+        assert_eq!(accept(uri, marked).0, full, "{marked}");
+    }
+    assert_eq!(accept(uri, "#pragma $").0, names);
+    for (marked, line) in [
+        ("#$", "#pragma version "),
+        ("# pr$", "# pragma version "),
+        ("#pragma op$", "#pragma optimize "),
+        ("#  pragma  evm-v$", "#  pragma  evm-version "),
+        ("# pragma enable$", "# pragma enable-decimals"),
+        // Replace the word under the cursor and keep the value after it.
+        ("#pragma o$pt codesize", "#pragma optimize codesize"),
+        ("#pragma optimize co$", "#pragma optimize codesize"),
+        ("#pragma optimize g$as", "#pragma optimize gas"),
+        ("#pragma nonreentrancy $", "#pragma nonreentrancy on"),
+        ("# pragma evm-version pr$", "# pragma evm-version prague"),
+    ] {
+        assert_eq!(accept(uri, marked).1, line, "{marked}");
+    }
+}
+
+#[test]
+fn completion_skips_pragmas_the_compiler_would_reject() {
+    let uri = "untitled:contract";
+    let (names, _) = accept(
+        uri,
+        "#pragma $\n# @version 0.4.3\nx: uint256  # pragma venom-experimental\n\"\"\"\n#pragma optimize gas\n\"\"\"",
+    );
+    assert_eq!(
+        names,
+        [
+            "optimize",
+            "evm-version",
+            "nonreentrancy",
+            "enable-decimals"
+        ]
+    );
+    // The pragma being edited is not a duplicate of itself.
+    assert_eq!(accept(uri, "#pragma opt$ gas").0, ["optimize"]);
+    let (names, _) = accept("untitled:interface.vyi", "#pragma no$");
+    assert!(names.is_empty(), "{names:?}");
+}
+
+#[test]
+fn completion_leaves_ordinary_comments_alone() {
+    for marked in [
+        "# $reset",
+        "# reset $",
+        "# the pragma $",
+        "## $",
+        "#pragmas $",
+        "#pragma unknown $",
+        "#pragma optimize gas $",
+        "#pragma enable-decimals $",
+        "x: uint256  # $",
+        "$# pragma",
+        "\"#pragma $\"",
+    ] {
+        let (names, _) = accept("untitled:contract", marked);
+        assert!(names.is_empty(), "{marked}: {names:?}");
+    }
 }
 
 #[test]
@@ -2559,6 +2671,34 @@ fn search_paths_editable_installs_and_the_vyper_on_path() {
             "{usage}"
         );
     }
+}
+
+#[test]
+fn version_pragmas_complete_with_the_installed_vyper() {
+    let dir = Scratch::new("vyper version");
+    let source = "#pragma version $";
+    let main = dir.uri("main.vy");
+    let mut ws = workspace(&json!({"rootUri":dir.uri("")}));
+    assert!(complete_in(&mut ws, &main, source).is_empty());
+
+    dir.write(
+        &format!("{SITE}/vyper/builtins/interfaces/IERC20.vyi"),
+        IERC20,
+    );
+    dir.write(&format!("{SITE}/vyper_extra-9.9.dist-info/METADATA"), "");
+    dir.write(
+        &format!("{SITE}/vyper-0.4.4+commit.d1c2354.dist-info/METADATA"),
+        "",
+    );
+    let mut ws = workspace(&json!({"rootUri":dir.uri("")}));
+    let mut offered = |marked: &str| {
+        complete_in(&mut ws, &main, marked)
+            .iter()
+            .map(|item| item["label"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(offered(source), ["0.4.4", "^0.4.4", ">=0.4.4"]);
+    assert_eq!(offered("# @version ^0$"), ["^0.4.4"]);
 }
 
 #[test]

@@ -4,6 +4,7 @@ use crate::analysis::{Access, Document, Import, Modules, Role, Site};
 use crate::builtins;
 use crate::formatting;
 use crate::libraries::{Environment, Libraries};
+use crate::pragma;
 use crate::syntax::{self, Kind};
 pub use checks::Check;
 use lsp_types::{CompletionItem, FormattingOptions, Hover, MarkupKind, Position, Range, TextEdit};
@@ -316,8 +317,12 @@ impl Workspace {
             }
             candidates.into_iter().collect()
         };
-        self.document(uri)
-            .complete(pos, arguments_only, |target| self.document(target), imports)
+        let doc = self.document(uri);
+        let installed = || self.libraries.vyper_version();
+        if let Some(items) = pragma::complete(doc.lines(), pos, uri.ends_with(".vyi"), installed) {
+            return items;
+        }
+        doc.complete(pos, arguments_only, |target| self.document(target), imports)
     }
 
     // Only borrow the target's own declarations, never its imports. Cycles need no recursion.
