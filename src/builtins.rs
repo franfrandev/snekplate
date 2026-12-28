@@ -450,4 +450,10 @@ catalog! {
             "Returns Bytes directly without ABI encoding. Only available on external functions returning Bytes[N]."
         },
         "reentrant" => "Opts out of the default guard enabled by the nonreentrancy pragma.",
+        "abstract" => {
+            "Declares an internal method without a body, written as `...`. A contract that initializes the module implements it with @override. Requires Vyper 0.5."
+        },
+        "override" => {
+            "Use as @override(module). Implements an abstract method of an initialized module. Repeat it to override the same method in several modules. Requires Vyper 0.5."
+        },
 }
