@@ -5,6 +5,7 @@ mod completion;
 mod diagnostics;
 
 use crate::builtins::{self, Builtin};
+use crate::pragma;
 use crate::syntax::{self, Kind, Line, Lines, Token};
 use lsp_types::{Position, Range};
 use std::{
@@ -24,9 +25,15 @@ pub enum Role {
     Constant,
     Immutable,
     Module,
+    Error,
 }
 
 impl Role {
+    /// Declarations whose indented lines are members, such as the fields of an event.
+    fn has_members(self) -> bool {
+        matches!(self, Self::Type | Self::Event | Self::Error)
+    }
+
     /// LSP has no constant token. IntelliJ styles static properties as constants.
     fn semantic_token(self, flags: u32) -> (u32, u32) {
         match self {
@@ -34,6 +41,7 @@ impl Role {
             // Immutables are set once per deployment.
             Self::Immutable => (Self::Property as u32, flags | READONLY),
             Self::Module => (NAMESPACE, flags),
+            Self::Error => (Self::Type as u32, flags),
             // The other variants are in LEGEND order.
             _ => (self as u32, flags),
         }
@@ -287,16 +295,20 @@ fn header(s: &[Word<'_>], owner: &str) -> Option<(usize, String, Role, String)> 
             Role::Function,
             "",
         ),
-        "struct" | "flag" | "enum" | "interface" | "event" if !second.is_empty() => (
-            1,
-            second.into(),
-            if first == "event" {
-                Role::Event
-            } else {
-                Role::Type
-            },
-            second,
-        ),
+        "struct" | "flag" | "enum" | "interface" | "event" | "error"
+            if s[0].token.kind == Kind::Keyword && !second.is_empty() =>
+        {
+            (
+                1,
+                second.into(),
+                match first {
+                    "event" => Role::Event,
+                    "error" => Role::Error,
+                    _ => Role::Type,
+                },
+                second,
+            )
+        }
         _ if s[0].token.kind == Kind::Name
             && (second == ":" || (!owner.is_empty() && second.is_empty())) =>
         {
@@ -423,7 +435,7 @@ impl Item {
             && lines[0].indent == 0
             && let Some((_, key, role, ty)) = header(top, "")
         {
-            if matches!(role, Role::Type | Role::Event) {
+            if role.has_members() {
                 for sub in &ss[1..] {
                     if let Some((_, field, kind, t)) = header(sub, &key) {
                         exported.push((field, kind, t));
@@ -473,7 +485,7 @@ impl Item {
             if (indent == 0 || !owner.is_empty())
                 && let Some((i, key, role, _)) = header(s, owner)
             {
-                if indent == 0 && matches!(role, Role::Type | Role::Event) {
+                if indent == 0 && role.has_members() {
                     owner = name(s, 1);
                 }
                 if let Some(b) = globals.lookup(&key) {
@@ -533,7 +545,7 @@ impl Item {
                         base.and_then(|b| globals.lookup(&format!("{}.{id}", b.ty)))
                     }
                 } else if i > 0 && matches!(name(s, i - 1), "(" | ",") && name(s, i + 1) == "=" {
-                    // Named arguments to struct and event constructors.
+                    // Named arguments to struct, event and error constructors.
                     caller[i]
                         .and_then(|j| j.checked_sub(1))
                         .and_then(|j| bound[j].as_ref())
@@ -892,6 +904,10 @@ impl Document {
             }
             Kind::Builtin => builtins::type_description(name)?,
             Kind::Decorator => builtins::decorator(name)?,
+            Kind::Comment => {
+                let (value, range) = pragma::hover(token, p)?;
+                return Some(value.render(kind, range));
+            }
             _ => return None,
         };
         Some(value.render(kind, token.range(p.line)))

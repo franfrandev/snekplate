@@ -127,7 +127,10 @@ fn options<'a>(
         return builtin_options(&before.last()?.token.text, positional);
     };
     if site.access == Access::Declare
-        || !matches!(site.role, Role::Event | Role::Type | Role::Function)
+        || !matches!(
+            site.role,
+            Role::Event | Role::Error | Role::Type | Role::Function
+        )
     {
         return None;
     }
@@ -149,12 +152,13 @@ fn options<'a>(
         }
         return None;
     }
-    // Vyper does not allow mixing positional and named event arguments.
+    // Vyper does not allow mixing positional and named event arguments, and errors only
+    // take named ones.
     let (item, _) = source.item_at(decl.line)?;
     if positional != 0
         || !matches!(
             item.lines[0].tokens.first()?.text.as_str(),
-            "event" | "struct"
+            "event" | "error" | "struct"
         )
     {
         return None;
